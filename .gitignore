@@ -1,0 +1,26 @@
+# Runtime data, accounts, API keys and downloaded market data
+data/
+*.log
+
+# Local secrets / config overrides
+.env
+.env.*
+config.json
+config.local.json
+
+# Python virtual environments & caches
+env/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Node
+node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

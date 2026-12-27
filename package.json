@@ -1,0 +1,18 @@
+{
+  "name": "nexus-portfolio",
+  "version": "4.0.0",
+  "description": "NEXUS portfolio dashboard, unified with an in-process Telegram signal engine (formerly the separate signalbot Go service).",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test src/*.test.js src/signalEngine/*.test.js",
+    "backtest:ta": "node src/signalEngine/runTaBacktest.js",
+    "report:approvals": "node src/signalEngine/reportApprovalStats.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "teleproto": "^1.229.0"
+  }
+}

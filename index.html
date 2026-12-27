@@ -1,0 +1,1026 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<meta name="theme-color" content="#080b0f"/>
+<meta name="description" content="NEXUS — Professional real-time portfolio dashboard for stocks, forex and crypto"/>
+<link rel="manifest" href="manifest.json"/>
+<title>NEXUS · Portfolio Dashboard</title>
+<link rel="stylesheet" href="src/styles.css"/>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet"/>
+<script src="src/vendor/chart.umd.js"></script>
+<script>window.Chart||document.write('<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"><\/script>')</script>
+</head>
+<body>
+<a class="skip-link" href="#mainContent">Skip to main content</a>
+
+<!-- TOPBAR -->
+<header class="topbar">
+  <div class="logo"><div class="logo-dot"></div><span class="logo-text">NEXUS</span><span class="logo-sep">·</span><span class="logo-sub">PORTFOLIO</span></div>
+  <div class="ticker-wrap"><div class="ticker-scroll" id="tickerScroll"></div></div>
+  <div class="topbar-status">
+    <div class="status-pill" id="cryptoStatus" data-env-only="crypto">○ WS</div>
+    <div class="status-pill" id="forexStatus">○ FX</div>
+    <div class="status-pill" id="dataHealthPill" role="button" tabindex="0" onclick="toggleDataHealthPanel()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleDataHealthPanel();}" style="cursor:pointer;" title="Data source health — click for details">● Data</div>
+    <div class="topbar-clock" id="clockDisplay"></div>
+    <div id="authWidget" style="display:flex;align-items:center;gap:8px;margin-left:10px;font-family:var(--mono);font-size:11px;"></div>
+  </div>
+</header>
+<div id="authModalBackdrop" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;align-items:center;justify-content:center;">
+  <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:24px;width:320px;font-family:var(--mono);">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+      <span id="authModalTitle" style="font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);">Log in</span>
+      <span style="cursor:pointer;color:var(--muted);" onclick="closeAuthModal()">✕</span>
+    </div>
+    <input class="inp" id="authEmailInput" type="email" placeholder="email" style="width:100%;margin-bottom:8px;box-sizing:border-box;"/>
+    <input class="inp" id="authPasswordInput" type="password" placeholder="password (min 8 chars)" style="width:100%;margin-bottom:12px;box-sizing:border-box;"/>
+    <div id="authError" style="color:var(--red);font-size:10px;margin-bottom:8px;display:none;"></div>
+    <button class="btn-sm" id="authSubmitBtn" style="width:100%;padding:8px;" onclick="submitAuthForm()">Log in</button>
+    <div style="text-align:center;margin-top:10px;font-size:10px;color:var(--muted);">
+      <span id="authSwitchPrompt">No account?</span> <a href="#" id="authSwitchLink" onclick="toggleAuthMode();return false;" style="color:var(--accent);">Sign up</a>
+    </div>
+  </div>
+</div>
+<div id="dataHealthDropdown" class="dh-dropdown" style="display:none;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+    <span style="font-family:var(--mono);font-size:10px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase;">Data Source Health</span>
+    <span style="font-family:var(--mono);font-size:9px;color:var(--muted);">this session</span>
+  </div>
+  <div id="dataHealthPanel"></div>
+</div>
+
+<!-- PORTFOLIO SWITCHER + MARKET ENVIRONMENT (Crypto & Stocks | Forex) -->
+<div class="subbar" id="workspaceBar">
+  <div id="portfolioSwitcher" class="portfolio-switcher"></div>
+  <div class="env-switch" role="group" aria-label="Market environment">
+    <span class="env-switch-lbl" id="envSwitchLabel">Environment</span>
+    <div class="env-seg" aria-labelledby="envSwitchLabel">
+      <button type="button" class="env-btn" data-env="crypto" aria-pressed="false" onclick="setEnv('crypto')" title="Crypto &amp; stocks workspace — crypto pairs, equities and their tools">🪙 Crypto &amp; Stocks</button>
+      <button type="button" class="env-btn" data-env="forex" aria-pressed="false" onclick="setEnv('forex')" title="Forex workspace — FX pairs, economic calendar, macro and FX news">💱 Forex</button>
+    </div>
+    <span class="env-status" id="envStatus" role="status" aria-live="polite"></span>
+  </div>
+</div>
+
+<!-- NAV — GROUPED (two-tier: category, then tabs within it) -->
+<nav class="nav-groups" id="navGroups">
+  <button class="nav-group-btn active" data-group="overview">📊 Portfolio</button>
+  <button class="nav-group-btn" data-group="markets">🌍 Markets</button>
+  <button class="nav-group-btn" data-group="trade">🎯 Trade &amp; Signals</button>
+  <button class="nav-group-btn" data-group="charts">🕯 Charts &amp; TA</button>
+  <button class="nav-group-btn" data-group="research">📰 Research</button>
+  <button class="nav-group-btn" data-group="tools">🔧 Tools</button>
+</nav>
+<nav class="main-nav" id="mainNav" data-active-group="overview">
+  <button class="nav-tab" data-group="overview" data-tab="overview">📊 Overview</button>
+  <button class="nav-tab" data-group="overview" data-tab="analytics">📈 Analytics</button>
+  <button class="nav-tab" data-group="overview" data-tab="watchlist">👁 Watchlist</button>
+  <button class="nav-tab" data-group="overview" data-tab="journal">📋 Journal</button>
+  <button class="nav-tab" data-group="overview" data-tab="pnlcal">📅 P&L Calendar</button>
+
+  <button class="nav-tab" data-group="markets" data-tab="markets">🌍 Markets</button>
+  <button class="nav-tab" data-group="markets" data-tab="heatmap">🌡️ Heatmap</button>
+  <button class="nav-tab" data-group="markets" data-tab="screener">⚡ Screener</button>
+  <button class="nav-tab" data-group="markets" data-tab="trending" data-env-only="crypto">🔥 Trending</button>
+  <button class="nav-tab" data-group="markets" data-tab="dexscreen" data-env-only="crypto">🔎 DEX Screener</button>
+
+  <button class="nav-tab" data-group="trade" data-tab="cockpit">🎯 Trade Cockpit</button>
+  <button class="nav-tab" data-group="trade" data-tab="tradesignals" data-env-only="crypto">📡 Trade Signals</button>
+  <button class="nav-tab" data-group="trade" data-tab="scanner">🤖 Signal Scanner</button>
+  <button class="nav-tab" data-group="trade" data-tab="perps" data-env-only="crypto">🎯 Perps</button>
+  <button class="nav-tab" data-group="trade" data-tab="lab">🧪 Strategy Lab</button>
+  <button class="nav-tab" data-group="trade" data-tab="alpha" data-env-only="crypto">💰 Alpha Feeds</button>
+  <button class="nav-tab" data-group="trade" data-tab="orderbook" data-env-only="crypto">📖 Order Book</button>
+
+  <button class="nav-tab" data-group="charts" data-tab="charts">🕯 Charts &amp; TA</button>
+  <button class="nav-tab" data-group="charts" data-tab="tvcharts">📺 TradingView Charts</button>
+  <button class="nav-tab" data-group="charts" data-tab="advancedta" data-env-only="crypto">🧬 Advanced TA</button>
+  <button class="nav-tab" data-group="charts" data-tab="patterns">🧩 Patterns</button>
+  <button class="nav-tab" data-group="charts" data-tab="backtest" data-env-only="crypto">⚙️ Backtester</button>
+
+  <button class="nav-tab" data-group="research" data-tab="news">📰 News</button>
+  <button class="nav-tab" data-group="research" data-tab="fundamentals">🏦 Fundamentals</button>
+  <button class="nav-tab" data-group="research" data-tab="macro">🗺️ Macro</button>
+  <button class="nav-tab" data-group="research" data-tab="calendar">🗓 Calendar</button>
+  <button class="nav-tab" data-group="research" data-tab="montecarlo">🎲 Monte Carlo</button>
+
+  <button class="nav-tab" data-group="tools" data-tab="tools">🔧 Tools</button>
+  <button class="nav-tab" data-group="tools" data-tab="expert">🧠 Expert Tools</button>
+  <button class="nav-tab" data-group="tools" data-tab="themes">🎨 Themes</button>
+  <button class="nav-tab" data-group="tools" data-tab="settings">⚙️ Settings</button>
+</nav>
+
+<div class="tab-container" id="mainContent" tabindex="-1">
+
+<!-- ── OVERVIEW ─────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-overview">
+  <div class="hero-band">
+    <div class="hero-left">
+      <div class="hero-label">TOTAL PORTFOLIO VALUE</div>
+      <div class="hero-val" id="totalValue">$—</div>
+      <div class="hero-sub" id="heroSub">Loading…</div>
+    </div>
+    <div class="hero-stats">
+      <div class="hstat"><div class="hstat-label">Day P&L</div><div class="hstat-val" id="dayPnl">—</div></div>
+      <div class="hstat"><div class="hstat-label">Total P&L</div><div class="hstat-val" id="totalPnl">—</div></div>
+      <div class="hstat"><div class="hstat-label">Positions</div><div class="hstat-val" id="posCount">—</div></div>
+      <div class="hstat"><div class="hstat-label">Cash</div><div class="hstat-val" id="cashVal">$8,200</div></div>
+      <div class="hstat"><div class="hstat-label">Best Today</div><div class="hstat-val up" id="bestPos">—</div></div>
+      <div class="hstat"><div class="hstat-label">Worst Today</div><div class="hstat-val dn" id="worstPos">—</div></div>
+    </div>
+    <canvas id="miniPerfChart" width="220" height="70" style="margin-left:auto;flex-shrink:0;"></canvas>
+  </div>
+  <div class="two-col" style="margin-top:16px;">
+    <div class="card">
+      <div class="card-hdr"><span class="card-title">Allocation</span><span class="badge badge-green" id="portfBadge">—</span></div>
+      <div id="allocBars"></div>
+      <div style="height:160px;margin-top:16px;position:relative;"><canvas id="perfChart"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-hdr"><span class="card-title">Add Position</span></div>
+      <select class="inp" id="assetType" style="margin-bottom:10px;">
+        <option value="stock">📈 Stock / ETF</option>
+        <option value="crypto">🪙 Crypto</option>
+        <option value="forex">💱 Forex Pair</option>
+      </select>
+      <input class="inp" id="addSymbol" placeholder="Symbol  (e.g. AAPL, BTC, EUR/USD)" style="margin-bottom:8px;"/>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+        <input class="inp" id="addQty"   placeholder="Quantity" type="number"/>
+        <input class="inp" id="addPrice" placeholder="Avg Price" type="number"/>
+      </div>
+      <button class="btn-primary" onclick="addPosition()">+ Add Position</button>
+    </div>
+  </div>
+  <div class="card" style="margin-top:16px;">
+    <div class="card-hdr">
+      <span class="card-title">Positions <span class="card-hint">Click row → chart &amp; TA</span></span>
+      <div class="tab-pills" role="group" aria-label="Filter positions by type">
+        <button class="pill active" onclick="filterPositions('all',this)">All</button>
+        <button class="pill" data-env-only="crypto" onclick="filterPositions('stock',this)">Stocks</button>
+        <button class="pill" data-env-only="crypto" onclick="filterPositions('crypto',this)">Crypto</button>
+        <button class="pill" data-env-only="forex" onclick="filterPositions('forex',this)">Forex</button>
+      </div>
+    </div>
+    <div class="tbl-head"><span></span><span>Asset</span><span class="r">Price</span><span class="r">24h</span><span class="r">Value</span><span class="r">P&L</span><span class="r">P&L%</span><span class="r">Type</span><span class="r">✕</span></div>
+    <div id="positionsList" class="scroll-area"></div>
+  </div>
+</div>
+
+<!-- ── ANALYTICS ─────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-analytics">
+  <div class="card-hdr" style="padding:0 0 14px;"><span class="card-title">Portfolio Analytics &amp; Risk Metrics</span></div>
+  <div id="analyticsPanel"></div>
+
+  <div class="card-hdr" style="padding:24px 0 14px;"><span class="card-title">Advanced Risk (Equity Curve)</span></div>
+  <div id="advRiskPanel"></div>
+
+  <div class="card-hdr" style="padding:24px 0 14px;"><span class="card-title">Correlation Matrix</span></div>
+  <div id="corrMatrixPanel"></div>
+</div>
+
+<!-- ── GLOBAL MARKETS ────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-markets">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Global Markets</span>
+    <div style="display:flex;gap:10px;align-items:center;">
+      <span id="gmTimestamp" style="font-size:13px;color:var(--muted);font-family:var(--mono);"></span>
+      <button class="btn-sm" onclick="fetchGlobalMarkets()">⟳ Refresh</button>
+    </div>
+  </div>
+  <div id="globalMarketsGrid" class="gm-grid"></div>
+</div>
+
+<!-- ── HEATMAP ──────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-heatmap">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Market Sentiment Heatmap</span>
+    <div style="display:flex;gap:16px;align-items:center;">
+      <span id="hmBull" style="font-family:var(--mono);font-size:14px;color:var(--green);font-weight:600;"></span>
+      <span id="hmBear" style="font-family:var(--mono);font-size:14px;color:var(--red);font-weight:600;"></span>
+      <span id="hmNeut" style="font-family:var(--mono);font-size:14px;color:var(--muted);"></span>
+      <button class="btn-sm" onclick="renderHeatmap()">⟳</button>
+    </div>
+  </div>
+  <div id="heatmapGrid"></div>
+</div>
+
+<!-- ── SCREENER ─────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-screener">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Asset Screener</span>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <select class="inp compact" id="screenerType" aria-label="Asset type" onchange="updateScreenerType(this.value)">
+        <option value="all">All Types</option><option value="stock">Stocks</option>
+        <option value="crypto">Crypto</option><option value="forex">Forex</option>
+      </select>
+      <select class="inp compact" aria-label="Sort by" onchange="updateScreenerSort(this.value)">
+        <option value="chg_desc">↓ Best 24h</option><option value="chg_asc">↑ Worst 24h</option>
+        <option value="val_desc">↓ Value</option><option value="pnl_desc">↓ P&L</option><option value="vol_desc">↓ Volatility</option>
+      </select>
+      <label class="scr-range"><span class="sr-only">Minimum 24h change</span>
+        <input class="inp compact" id="screenerMinChg" type="number" aria-label="Minimum 24h change percent" value="-100" style="width:80px;" oninput="updateScreenerRange()"/></label>
+      <span style="color:var(--muted);">to</span>
+      <label class="scr-range"><span class="sr-only">Maximum 24h change</span>
+        <input class="inp compact" id="screenerMaxChg" type="number" aria-label="Maximum 24h change percent" value="100"  style="width:80px;" oninput="updateScreenerRange()"/></label>
+    </div>
+  </div>
+  <div class="scr-head"><span></span><span>Asset</span><span class="r">Price</span><span class="r">24h %</span><span class="r">Value</span><span class="r">P&L</span><span class="r">Volatility</span><span class="r">Type</span></div>
+  <div id="screenerBody" class="scroll-area" style="max-height:calc(100vh - 280px);"></div>
+</div>
+
+<!-- ── CHARTS & TA ───────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-charts">
+  <div class="card-hdr" style="padding:0 0 14px;"><span class="card-title">Charts &amp; Technical Analysis</span><span class="card-hint">Select an asset below</span></div>
+  <div class="chart-picker-grid" id="chartPickerGrid"></div>
+  <div id="inlineChartArea" style="margin-top:16px;"></div>
+</div>
+
+<!-- ── SIGNAL SCANNER ───────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-scanner">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Rule-Based Signal Scanner</span>
+    <div style="display:flex;gap:10px;align-items:center;">
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Scans RSI · MACD · Bollinger Bands · EMA cross · every 30s</span>
+      <button class="btn-sm" onclick="runSignalScanner();renderScannerAlerts()">⟳ Scan Now</button>
+    </div>
+  </div>
+  <div id="scannerAlerts" class="scroll-area" style="max-height:calc(100vh - 240px);"></div>
+</div>
+
+<!-- ── ORDER BOOK ───────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-orderbook">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Live Order Book Depth</span>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <select class="inp compact" id="obSymSelect">
+        <option value="BTC">BTC/USDT</option><option value="ETH">ETH/USDT</option>
+        <option value="SOL">SOL/USDT</option><option value="DOGE">DOGE/USDT</option>
+        <option value="XRP">XRP/USDT</option><option value="BNB">BNB/USDT</option>
+      </select>
+      <button class="btn-sm" onclick="openOrderBook(document.getElementById('obSymSelect').value)">▶ Connect</button>
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Binance WebSocket · 100ms updates · Top 10 levels</span>
+    </div>
+  </div>
+  <div id="orderBookPanel" style="min-height:200px;"><div style="padding:32px;text-align:center;font-family:var(--mono);font-size:13px;color:var(--muted);">Select a symbol and click Connect to stream live order book.</div></div>
+</div>
+
+<!-- ── PERPS ─────────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-perps">
+  <div class="perp-ws">
+    <section class="perp-main" aria-label="Perpetual futures table">
+      <div class="perp-toolbar" role="toolbar" aria-label="Perp filters and actions">
+        <button class="btn-primary perp-load-btn" onclick="loadAllPerps()" title="Fetch Binance (CEX) + Hyperliquid (DEX) perpetuals and scan RSI">⬇ Load All Perps</button>
+        <button class="btn-sm" onclick="scanAllPerpsRSI()" title="Scan RSI for symbols not scanned yet">📊 Scan remaining RSI</button>
+        <select class="inp compact" id="perpsSourceFilter" aria-label="Filter by source" onchange="setPerpsSourceFilter(this.value)">
+          <option value="all">All sources</option>
+          <option value="CEX">CEX (Binance)</option>
+          <option value="DEX">DEX (Hyperliquid)</option>
+        </select>
+        <select class="inp compact" id="perpsSignalFilter" aria-label="Filter by signal" onchange="setPerpsSignalFilter(this.value, this)">
+          <option value="all">All signals</option>
+          <option value="overbought">▲ Overbought</option>
+          <option value="oversold">▼ Oversold</option>
+          <option value="divergent">◆ Divergent</option>
+          <option value="extreme_funding">🔥 Extreme funding</option>
+          <option value="high_confidence">🎯 High confidence</option>
+          <option value="pinned">📌 Pinned</option>
+        </select>
+        <select class="inp compact" id="perpsSort" aria-label="Sort perps" onchange="setPerpsSort(this.value)">
+          <option value="volume">↓ Volume</option>
+          <option value="funding">↓ |Funding|</option>
+          <option value="rsi_desc">↓ RSI (overbought first)</option>
+          <option value="rsi_asc">↑ RSI (oversold first)</option>
+          <option value="chg">↓ 24h %</option>
+          <option value="composite">↓ Composite signal strength</option>
+        </select>
+        <input class="inp compact perp-search" id="perpsSearch" type="search" aria-label="Filter symbols by name" placeholder="🔍 Filter symbol…" oninput="filterPerpsSearch(this.value)"/>
+        <details class="perp-thresholds" id="perpThresholds">
+          <summary title="RSI and funding thresholds used by the next scan">⚙ Thresholds</summary>
+          <div class="perp-thresholds-pop" role="group" aria-label="Signal thresholds">
+            <label for="perpThOb">RSI Overbought ≥</label><input id="perpThOb" type="number" value="70" min="50" max="95" class="inp compact" onchange="setPerpThreshold('ob',this.value)"/>
+            <label for="perpThOs">RSI Oversold ≤</label><input id="perpThOs" type="number" value="30" min="5" max="50" class="inp compact" onchange="setPerpThreshold('os',this.value)"/>
+            <label for="perpThFund">Extreme funding ≥ %</label><input id="perpThFund" type="number" value="0.05" step="0.01" min="0.01" class="inp compact" onchange="setPerpThreshold('funding',this.value)"/>
+            <label for="perpThProx">Level proximity ≤ %</label><input id="perpThProx" type="number" value="0.5" step="0.1" min="0.1" class="inp compact" onchange="setPerpThreshold('proximity',this.value)"/>
+            <p class="perp-th-note">Applies to the next scan, not retroactively.</p>
+          </div>
+        </details>
+        <span id="perpsCounts" class="perp-counts" role="status" aria-live="polite">No perps loaded yet</span>
+      </div>
+      <div id="perpsStatus" class="perp-status" role="status" aria-live="polite"></div>
+      <div class="perp-table-wrap">
+        <div class="perp-head" role="row">
+          <span role="columnheader">Src</span><span role="columnheader">Symbol</span><span role="columnheader" class="r">Price</span><span role="columnheader" class="r">24h %</span><span role="columnheader" class="r">Funding</span><span role="columnheader" class="r">Volume</span><span role="columnheader" class="r">RSI 1h/4h</span><span role="columnheader" class="r">Signal</span>
+        </div>
+        <div id="perpsBody"></div>
+      </div>
+    </section>
+    <aside class="perp-side" aria-label="Perp insights">
+      <div class="perp-side-tabs" role="tablist" aria-label="Perp insights">
+        <button class="perp-side-tab active" role="tab" id="perpTabMovers" aria-selected="true" aria-controls="perpSideMovers" data-pside="movers" onclick="setPerpSideTab('movers')">📈 Movers</button>
+        <button class="perp-side-tab" role="tab" id="perpTabAlerts" aria-selected="false" aria-controls="perpSideAlerts" data-pside="alerts" tabindex="-1" onclick="setPerpSideTab('alerts')">🔔 Alerts</button>
+        <button class="perp-side-tab" role="tab" id="perpTabLaunches" aria-selected="false" aria-controls="perpSideLaunches" data-pside="launches" tabindex="-1" onclick="setPerpSideTab('launches')">🆕 Launches</button>
+        <button class="perp-side-tab" role="tab" id="perpTabTrack" aria-label="Signal track record" title="Signal track record" aria-selected="false" aria-controls="perpSideTrack" data-pside="track" tabindex="-1" onclick="setPerpSideTab('track')">🎯 Track</button>
+      </div>
+      <div class="perp-side-panels">
+        <div class="perp-side-panel active" id="perpSideMovers" role="tabpanel" aria-labelledby="perpTabMovers">
+          <div id="perpsLeaderboard"></div>
+        </div>
+        <div class="perp-side-panel" id="perpSideAlerts" role="tabpanel" aria-labelledby="perpTabAlerts" hidden>
+          <div class="perp-alert-cfg" role="group" aria-label="Alert types">
+            <label><input type="checkbox" checked onchange="_perpAlertConfig.enabled=this.checked;savePerpAlertConfig();"/> Enabled</label>
+            <label><input type="checkbox" checked onchange="_perpAlertConfig.onConfluence=this.checked;savePerpAlertConfig();"/> 🎯 Confluence</label>
+            <label><input type="checkbox" checked onchange="_perpAlertConfig.onExtremeFunding=this.checked;savePerpAlertConfig();"/> 🔥 Ext. funding</label>
+            <label><input type="checkbox" checked onchange="_perpAlertConfig.onArb=this.checked;savePerpAlertConfig();"/> ⚡ Arbitrage</label>
+            <label><input type="checkbox" checked onchange="_perpAlertConfig.onNewListing=this.checked;savePerpAlertConfig();"/> 🆕 New listings</label>
+            <button class="btn-sm" onclick="clearPerpAlertHistory()">Clear</button>
+          </div>
+          <div id="perpAlertHistory"></div>
+        </div>
+        <div class="perp-side-panel" id="perpSideLaunches" role="tabpanel" aria-labelledby="perpTabLaunches" hidden>
+          <p class="perp-side-hint">Newly listed perps detected between scans (CEX + DEX), newest first.</p>
+          <div id="newListingsPanel"></div>
+        </div>
+        <div class="perp-side-panel" id="perpSideTrack" role="tabpanel" aria-labelledby="perpTabTrack" hidden>
+          <div id="signalTrackRecord"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<!-- ── DEX SCREENER ──────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-dexscreen">
+  <div class="card-hdr" style="padding:0 0 14px;flex-wrap:wrap;gap:10px;">
+    <span class="card-title">DEX Screener — On-Chain Pairs</span>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <input class="inp compact" id="dexSearchInput" placeholder="Search token (e.g. PEPE)…" style="width:180px;" onkeydown="if(event.key==='Enter')searchDexScreener();"/>
+      <button class="btn-primary" style="width:auto;padding:10px 16px;" onclick="searchDexScreener()">🔎 Search</button>
+      <button class="btn-sm" onclick="loadDexScreener()">Load Default Watchlist</button>
+    </div>
+  </div>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+    <select class="inp compact" onchange="setDexSort(this.value)">
+      <option value="volume">↓ Volume 24h</option>
+      <option value="marketCap">↓ Market Cap (FDV)</option>
+      <option value="liquidity">↓ Liquidity</option>
+      <option value="chg">↓ 24h %</option>
+      <option value="buyPressure">↓ Buy Pressure</option>
+    </select>
+    <select class="inp compact" onchange="setDexMinLiquidity(this.value)">
+      <option value="0">Any liquidity</option>
+      <option value="10000">Min $10K liquidity</option>
+      <option value="100000">Min $100K liquidity</option>
+      <option value="1000000">Min $1M liquidity</option>
+    </select>
+    <span id="dexCounts" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-left:auto;">No pairs loaded yet</span>
+  </div>
+  <div id="dexStatus" style="font-family:var(--mono);font-size:11px;color:var(--accent2);margin-bottom:10px;min-height:14px;"></div>
+  <div class="dex-head">
+    <span>Chain</span><span>Pair</span><span class="r">Price</span><span class="r">24h %</span><span class="r">Mkt Cap</span><span class="r">Liquidity</span><span class="r">Vol 24h</span><span>Buy Pressure (24h tx)</span>
+  </div>
+  <div id="dexBody" class="scroll-area" style="max-height:calc(100vh - 320px);"></div>
+  <div style="margin-top:10px;font-family:var(--mono);font-size:10px;color:var(--muted);">
+    Market cap is FDV (fully diluted valuation) from DexScreener — not circulating-supply market cap, which this API doesn't expose. Buy Pressure is a transaction-COUNT ratio (buys vs sells), not a volume split — DexScreener's public API doesn't provide buy/sell volume separately.
+  </div>
+</div>
+
+<!-- ── TRADE COCKPIT ──────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-cockpit">
+  <div class="card" style="margin-bottom:16px;">
+    <div class="card-hdr"><span class="card-title">🎯 Trade Cockpit</span></div>
+    <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:14px;line-height:1.6;">
+      Analyze a symbol, size the position against your own account risk, then send it straight to your portfolio — no tab-hopping between Charts, Position Sizer and Overview.
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">
+      <div>
+        <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px;">ASSET</div>
+        <select class="inp" id="cockpitType">
+          <option value="stock">📈 Stock / ETF</option>
+          <option value="crypto">🪙 Crypto</option>
+          <option value="forex">💱 Forex Pair</option>
+        </select>
+      </div>
+      <div style="flex:1;min-width:180px;">
+        <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px;">SYMBOL</div>
+        <input class="inp" id="cockpitSymbol" placeholder="e.g. AAPL, BTC, EURUSD" onkeydown="if(event.key==='Enter')analyzeCockpitSymbol()" style="width:100%;box-sizing:border-box;"/>
+      </div>
+      <button class="btn-sm" onclick="analyzeCockpitSymbol()">🔍 Analyze</button>
+    </div>
+    <div id="cockpitStatus" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:10px;"></div>
+  </div>
+
+  <div id="cockpitResults" style="display:none;">
+    <div class="two-col">
+      <div class="card">
+        <div class="card-hdr"><span class="card-title">Signal Read</span><span class="badge" id="cockpitBiasBadge"></span></div>
+        <div id="cockpitPriceMeta" style="margin-bottom:14px;"></div>
+        <div id="cockpitSignalList"></div>
+        <button class="btn-sm" style="margin-top:14px;width:100%;" onclick="openCockpitFullChart()">📺 Open Full Chart</button>
+      </div>
+      <div class="card">
+        <div class="card-hdr"><span class="card-title">Size &amp; Send</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:6px;">
+          <div>
+            <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px;">ACCOUNT RISK %</div>
+            <input class="inp" id="cockpitRiskPct" type="number" value="1" min="0.1" step="0.1" oninput="calcCockpitSize()" style="width:100%;box-sizing:border-box;"/>
+          </div>
+          <div>
+            <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px;">STOP-LOSS PRICE</div>
+            <input class="inp" id="cockpitStop" type="number" step="any" oninput="calcCockpitSize()" style="width:100%;box-sizing:border-box;"/>
+          </div>
+        </div>
+        <div id="cockpitStopHint" style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:12px;"></div>
+        <div id="cockpitSizeResult" style="margin-bottom:14px;"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;">
+          <div>
+            <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px;">QUANTITY</div>
+            <input class="inp" id="cockpitQty" type="number" step="any" style="width:100%;box-sizing:border-box;"/>
+          </div>
+          <div>
+            <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px;">ENTRY PRICE</div>
+            <input class="inp" id="cockpitEntry" type="number" step="any" style="width:100%;box-sizing:border-box;"/>
+          </div>
+        </div>
+        <button class="btn-sm" style="width:100%;background:var(--accent);color:var(--bg);font-weight:700;" onclick="sendCockpitToPortfolio()">+ Add to Portfolio</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ── TRADE SIGNALS ─────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-tradesignals">
+  <div class="card-hdr" style="padding:0 0 14px;flex-wrap:wrap;gap:10px;">
+    <span class="card-title">Trade Signals — What's Actionable Right Now</span>
+    <button class="btn-sm" onclick="renderTradeSignalsTab()">⟳ Refresh</button>
+  </div>
+  <div id="tradeSignalsPanel"></div>
+  <div id="labSignalsBlock"></div>
+  <div style="margin-top:24px;padding-top:16px;border-top:1px solid var(--border2);">
+    <div id="telegramSignalsPanel"></div>
+  </div>
+</div>
+
+<!-- ── ALPHA FEEDS (perps + Polymarket composite screeners) ───────────────────── -->
+<div class="tab-panel" id="tab-alpha">
+  <div class="card-hdr" style="padding:0 0 14px;flex-wrap:wrap;gap:10px;">
+    <span class="card-title">Alpha Feeds — Server-Scored Movers</span>
+    <button class="btn-sm" onclick="renderAlphaFeedsTab()">⟳ Refresh</button>
+  </div>
+  <div style="font-family:var(--mono);font-size:10px;color:var(--amber);background:rgba(245,166,35,.1);border:1px solid rgba(245,166,35,.3);border-radius:6px;padding:8px 12px;margin-bottom:16px;">
+    ⚠ Composite scores are sorting heuristics built from public data (funding rate, volume, price-change extremity for perps; price-move vs. volume/liquidity for Polymarket) — not probability estimates, not recommendations, not signal quality assurance. High score means "unusual and worth a look," not "will keep moving that direction."
+  </div>
+  <div id="perpsAlphaPanel" style="margin-bottom:24px;"></div>
+  <div id="polymarketAlphaPanel"></div>
+</div>
+
+<!-- ── NEWS ─────────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-news">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Market Intelligence</span>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <span id="newsCount" style="font-size:13px;color:var(--muted);font-family:var(--mono);"></span>
+      <input class="inp compact" id="newsSearch" placeholder="🔍 Search headlines…" oninput="applyNewsFilter()" style="width:200px;"/>
+      <select class="inp compact" id="newsCategory" onchange="onNewsCategoryChange()">
+        <option value="markets">Markets</option>
+        <option value="crypto">Crypto</option>
+        <option value="forex">Forex</option>
+        <option value="stocks">Stocks</option>
+        <option value="economy">Economy</option>
+        <option value="regulators">Regulators</option>
+        <option value="centralbanks">Central Banks</option>
+      </select>
+      <button class="btn-sm" onclick="toggleNewsFeedPanel()">⚙ Feeds</button>
+      <button class="btn-sm" id="fetchNewsBtn" onclick="fetchAINews(true)">⟳ Refresh</button>
+    </div>
+  </div>
+  <!-- Tag filter row -->
+  <div class="tag-filter-row">
+    <button class="tag-filter-btn active" id="nf-all"      onclick="setNewsTag('all',this)"     >All</button>
+    <button class="tag-filter-btn"        id="nf-BULLISH"  onclick="setNewsTag('BULLISH',this)" >▲ Bullish</button>
+    <button class="tag-filter-btn"        id="nf-BEARISH"  onclick="setNewsTag('BEARISH',this)" >▼ Bearish</button>
+    <button class="tag-filter-btn"        id="nf-CRYPTO"   data-env-only="crypto" onclick="setNewsTag('CRYPTO',this)"  >🪙 Crypto</button>
+    <button class="tag-filter-btn"        id="nf-FOREX"    data-env-only="forex" onclick="setNewsTag('FOREX',this)"   >💱 Forex</button>
+    <button class="tag-filter-btn"        id="nf-EARNINGS" data-env-only="crypto" onclick="setNewsTag('EARNINGS',this)">📊 Earnings</button>
+    <button class="tag-filter-btn"        id="nf-MACRO"    onclick="setNewsTag('MACRO',this)"   >🌐 Macro</button>
+    <button class="tag-filter-btn"        id="nf-RATES"    onclick="setNewsTag('RATES',this)"   >🏦 Rates</button>
+    <button class="tag-filter-btn"        id="nf-TECH"     data-env-only="crypto" onclick="setNewsTag('TECH',this)"    >💻 Tech</button>
+    <button class="tag-filter-btn"        id="nf-POLICY"   onclick="setNewsTag('POLICY',this)"  >⚖️ Policy</button>
+  </div>
+  <div id="newsFeedToggles" style="display:none;margin-bottom:14px;"></div>
+  <div id="newsFeed" class="news-loading">
+    <span class="ldot">●</span><span class="ldot">●</span><span class="ldot">●</span>
+    &nbsp;Loading news…
+  </div>
+</div>
+
+<!-- ── WATCHLIST ──────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-watchlist">
+  <div class="card-hdr" style="padding:0 0 14px;"><span class="card-title">Watchlist</span><button class="btn-sm" onclick="openAddWatchModal()">+ Add Symbol</button></div>
+  <div id="watchlistContainer"></div>
+</div>
+
+<!-- ── JOURNAL ───────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-journal">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Trade Journal</span>
+    <div style="display:flex;gap:10px;">
+      <button class="btn-sm" onclick="openManualTradeModal()">+ Log Trade</button>
+      <button class="btn-sm" onclick="exportPortfolioCSV()">⬇ Export CSV</button>
+      <button class="btn-sm" onclick="generateShareLink()">🔗 Share Portfolio</button>
+    </div>
+  </div>
+  <div id="journalList" class="scroll-area" style="max-height:calc(100vh - 240px);"></div>
+</div>
+
+<!-- ── CALENDAR ──────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-calendar">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Economic Calendar</span>
+    <div style="display:flex;gap:10px;align-items:center;">
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Live: Forex Factory · Static fallback included</span>
+      <button class="btn-sm" onclick="fetchEconomicCalendar()">⟳ Refresh</button>
+    </div>
+  </div>
+  <div id="econCalendar"></div>
+</div>
+
+<!-- ── TOOLS ─────────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-tools">
+  <div class="tools-grid">
+    <div class="card"><div class="card-hdr"><span class="card-title">Currency Converter</span></div><div id="converterUI"></div></div>
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title">Price Alerts</span>
+        <div style="display:flex;gap:8px;">
+          <button class="btn-sm" id="pushPermBtn" onclick="requestPushPermission()" style="color:var(--muted);">🔕 Push</button>
+          <button class="btn-sm" onclick="openAlertModal()">+ Alert</button>
+        </div>
+      </div>
+      <div id="alertsList"></div>
+    </div>
+  </div>
+  <div class="tools-grid">
+    <div class="card">
+      <div class="card-hdr"><span class="card-title">📱 Telegram Alerts Bot</span></div>
+      <div id="telegramPanel"></div>
+    </div>
+    <div class="card">
+      <div class="card-hdr"><span class="card-title">Export &amp; Share</span></div>
+      <div style="display:flex;flex-direction:column;gap:10px;padding-top:4px;">
+        <button class="btn-primary" onclick="exportPortfolioCSV()" style="font-size:13px;">⬇ Export Portfolio CSV</button>
+        <button class="btn-primary" onclick="generateShareLink()" style="font-size:13px;background:rgba(0,150,255,.12);border-color:rgba(0,150,255,.3);color:var(--accent2);">🔗 Generate Share Link</button>
+        <button class="btn-primary" onclick="window.print()" style="font-size:13px;background:rgba(153,69,255,.12);border-color:rgba(153,69,255,.3);color:var(--purple);">🖨 Print / Save PDF</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ── THEMES ─────────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-themes">
+  <div class="card-hdr" style="padding:0 0 14px;"><span class="card-title">Theme &amp; Display Customisation</span></div>
+  <div class="card" style="max-width:600px;"><div id="themePanel"></div></div>
+</div>
+
+
+<!-- ── EXPERT TOOLS ───────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-expert">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Expert Tools</span>
+    <span class="card-hint">Professional-grade analytics for serious traders</span>
+  </div>
+
+  <div class="expert-grid">
+    <!-- Fear & Greed (crypto sentiment — hidden in Forex workspace) -->
+    <div class="expert-card" data-env-only="crypto">
+      <div class="expert-card-title">Fear &amp; Greed Index</div>
+      <div id="fearGreedPanel"><div style="text-align:center;padding:20px;color:var(--muted);font-family:var(--mono);">Loading…</div></div>
+    </div>
+
+    <!-- Position Sizer -->
+    <div class="expert-card">
+      <div class="expert-card-title">Position Sizing Calculator</div>
+      <div id="positionSizerPanel"></div>
+    </div>
+  </div>
+
+  <!-- P&L Calculator full width -->
+  <div class="expert-card" style="margin-bottom:16px;">
+    <div class="expert-card-title">P&amp;L Calculator with Fees &amp; Leverage</div>
+    <div id="pnlCalcPanel"></div>
+  </div>
+
+  <!-- Correlation Matrix full width -->
+  <div class="expert-card">
+    <div class="expert-card-title">Asset Correlation Matrix (Live Price History)</div>
+    <div id="correlationMatrix"></div>
+    <div style="text-align:right;margin-top:10px;">
+      <button class="btn-sm" onclick="renderCorrelationMatrix()">⟳ Recalculate</button>
+    </div>
+  </div>
+</div>
+
+
+<!-- ── PRO CHARTS (TradingView) ──────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-tvcharts">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Professional Charts <span class="card-hint">TradingView embed — free, no login</span></span>
+  </div>
+  <div class="chart-picker-grid" id="tvPickerGrid" style="margin-bottom:16px;"></div>
+  <div style="font-family:var(--mono);font-size:12px;color:var(--muted);margin-bottom:10px;" id="tvChartTitle">Select an asset above</div>
+  <div id="tvChartContainer"></div>
+</div>
+
+<!-- ── BACKTESTER ─────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-lab"><div id="labRoot" class="lab-root"></div></div>
+
+<div class="tab-panel" id="tab-backtest" data-env-only="crypto">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Strategy Backtester</span>
+    <span class="card-hint">Real Binance data · Crypto only · No key needed</span>
+  </div>
+  <div class="card" style="margin-bottom:16px;">
+    <div class="bt-form-grid">
+      <div>
+        <label style="font-family:var(--mono);font-size:11px;color:var(--muted);" for="btSym">Symbol</label>
+        <input class="inp" id="btSym" value="BTC" placeholder="BTC" style="margin-top:4px;"/>
+      </div>
+      <div>
+        <label style="font-family:var(--mono);font-size:11px;color:var(--muted);">Strategy</label>
+        <select class="inp" id="btStrategy" style="margin-top:4px;">
+          <option value="ema_cross">EMA Crossover (9/21)</option>
+          <option value="rsi_reversal">RSI Mean Reversion</option>
+          <option value="macd_signal">MACD Signal Cross</option>
+          <option value="bb_breakout">Bollinger Breakout</option>
+        </select>
+      </div>
+      <div>
+        <label style="font-family:var(--mono);font-size:11px;color:var(--muted);">Interval</label>
+        <select class="inp" id="btInterval" style="margin-top:4px;">
+          <option value="1h">1 Hour</option>
+          <option value="4h">4 Hours</option>
+          <option value="1d" selected>1 Day</option>
+          <option value="1w">1 Week</option>
+        </select>
+      </div>
+      <div>
+        <label style="font-family:var(--mono);font-size:11px;color:var(--muted);">Candles</label>
+        <input class="inp" id="btLimit" type="number" value="365" style="margin-top:4px;"/>
+      </div>
+      <div>
+        <label style="font-family:var(--mono);font-size:11px;color:var(--muted);">Capital ($)</label>
+        <input class="inp" id="btCapital" type="number" value="10000" style="margin-top:4px;"/>
+      </div>
+    </div>
+    <button class="btn-primary" id="btRunBtn" onclick="runBacktest()" style="max-width:200px;">▶ Run Backtest</button>
+  </div>
+  <div id="btResults"></div>
+</div>
+
+<!-- ── MACRO DASHBOARD ────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-macro">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Macro Dashboard</span>
+    <button class="btn-sm" onclick="renderMacroDashboard()">⟳ Refresh All</button>
+  </div>
+  <div class="macro-cards-grid">
+    <div class="card">
+      <div class="card-hdr"><span class="card-title">Yield Curve &amp; DXY</span></div>
+      <div id="yieldCurvePanel"></div>
+    </div>
+    <div class="card" data-env-only="crypto">
+      <div class="card-hdr"><span class="card-title">Crypto Funding Rates</span></div>
+      <div id="fundingRatesPanel"><div style="color:var(--muted);font-family:var(--mono);font-size:12px;padding:12px;">Loading…</div></div>
+    </div>
+    <div class="card" data-env-only="crypto">
+      <div class="card-hdr"><span class="card-title">Derivatives (OI &amp; Long/Short)</span></div>
+      <div id="derivativesPanel"><div style="color:var(--muted);font-family:var(--mono);font-size:12px;padding:12px;">Loading…</div></div>
+    </div>
+    <div class="card" data-env-only="crypto">
+      <div class="card-hdr"><span class="card-title">Ethereum Gas Prices</span></div>
+      <div id="gasTrackerPanel"><div style="color:var(--muted);font-family:var(--mono);font-size:12px;padding:12px;">Loading…</div></div>
+    </div>
+  </div>
+  <div class="card" style="margin-bottom:16px;">
+    <div class="card-hdr">
+      <span class="card-title">Stress Test Simulator</span>
+      <span class="card-hint" id="stressEnvHint"></span>
+    </div>
+    <div style="display:flex;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
+      <select class="inp compact" id="stressScenario" aria-label="Stress scenario">
+        <option value="crypto_crash">Crypto Crash -40%</option>
+        <option value="stock_bear">Stock Bear Market -30%</option>
+        <option value="usd_surge">USD Surge +10%</option>
+        <option value="rate_hike">Fed Rate Hike Shock</option>
+        <option value="bull_run">Crypto Bull Run +100%</option>
+        <option value="black_swan">Black Swan -60%</option>
+      </select>
+      <button class="btn-sm" onclick="runStressTest()">▶ Run Scenario</button>
+    </div>
+    <div id="stressResult"></div>
+  </div>
+  <div class="card" style="margin-bottom:16px;" data-env-only="crypto">
+    <div class="card-hdr"><span class="card-title">DeFi TVL — Top Protocols</span></div>
+    <div id="defiTVLPanel"><div style="color:var(--muted);font-family:var(--mono);font-size:12px;padding:12px;">Loading…</div></div>
+  </div>
+  <div class="card">
+    <div class="card-hdr" style="flex-wrap:wrap;gap:10px;">
+      <span class="card-title">Macro News &amp; Alerts</span>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <label style="font-family:var(--mono);font-size:11px;color:var(--muted);display:flex;gap:6px;align-items:center;">
+          <input type="checkbox" id="macroAlertToggle" checked onchange="_macroAlertConfig.enabled=this.checked;saveMacroAlertConfig();"/> Auto-alert
+        </label>
+        <select class="inp compact" id="macroAlertThreshold" onchange="_macroAlertConfig.minSeverity=parseInt(this.value);saveMacroAlertConfig();">
+          <option value="20">Notable+</option>
+          <option value="45" selected>High Impact+</option>
+          <option value="70">Critical only</option>
+        </select>
+        <button class="btn-sm" onclick="testMacroAlert()">🔔 Test</button>
+        <button class="btn-sm" onclick="renderMacroNewsPanel()">⟳ Refresh</button>
+      </div>
+    </div>
+    <div class="macro-news-tabs" style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
+      <button class="macro-news-tab active" data-cat="fx" onclick="setMacroNewsTab('fx',this)">💱 FX</button>
+      <button class="macro-news-tab" data-cat="stocks" data-env-only="crypto" onclick="setMacroNewsTab('stocks',this)">📈 Stocks</button>
+      <button class="macro-news-tab" data-cat="tech" data-env-only="crypto" onclick="setMacroNewsTab('tech',this)">💻 Tech</button>
+      <button class="macro-news-tab" data-cat="monetary_policy" onclick="setMacroNewsTab('monetary_policy',this)">🏦 Monetary Policy</button>
+    </div>
+    <div id="macroMoodGauge" style="margin-bottom:14px;"></div>
+    <div id="macroNewsFeed"><div style="color:var(--muted);font-family:var(--mono);font-size:12px;padding:12px;">Loading…</div></div>
+
+    <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border2);">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+        <span style="font-family:var(--mono);font-size:11px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase;">Alert History</span>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <label style="font-family:var(--mono);font-size:10px;color:var(--muted);display:flex;gap:5px;align-items:center;"><input type="checkbox" checked onchange="toggleMacroCategoryAlert('fx',this.checked)"/> FX</label>
+          <label data-env-only="crypto" style="font-family:var(--mono);font-size:10px;color:var(--muted);display:flex;gap:5px;align-items:center;"><input type="checkbox" checked onchange="toggleMacroCategoryAlert('stocks',this.checked)"/> Stocks</label>
+          <label data-env-only="crypto" style="font-family:var(--mono);font-size:10px;color:var(--muted);display:flex;gap:5px;align-items:center;"><input type="checkbox" checked onchange="toggleMacroCategoryAlert('tech',this.checked)"/> Tech</label>
+          <label style="font-family:var(--mono);font-size:10px;color:var(--muted);display:flex;gap:5px;align-items:center;"><input type="checkbox" checked onchange="toggleMacroCategoryAlert('monetary_policy',this.checked)"/> Monetary Policy</label>
+          <button class="btn-sm" onclick="clearMacroAlertHistory()">Clear</button>
+        </div>
+      </div>
+      <div id="macroAlertHistory" class="scroll-area" style="max-height:220px;"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ── PATTERN SCANNER ────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-patterns">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Chart Pattern Scanner</span>
+    <div style="display:flex;gap:10px;align-items:center;">
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Double Top/Bottom · Head &amp; Shoulders · Flags · Triangles · RSI Divergence</span>
+      <button class="btn-sm" onclick="runPatternScan()">⟳ Scan Now</button>
+    </div>
+  </div>
+  <div id="patternScanResults" class="scroll-area" style="max-height:calc(100vh - 240px);"></div>
+</div>
+
+<!-- ── ADVANCED TA ────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-advancedta">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Advanced TA</span>
+    <div style="display:flex;gap:10px;align-items:center;">
+      <input class="inp compact" id="advTASymInput" placeholder="Symbol, e.g. BTC" style="width:120px;" onkeydown="if(event.key==='Enter') runAdvancedTA(this.value)">
+      <button class="btn-sm" onclick="runAdvancedTA(document.getElementById('advTASymInput').value)">Analyze</button>
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">SMC/ICT · Wyckoff · Ichimoku+MTF · Fibonacci/Elliott · Order Flow · Harmonics</span>
+    </div>
+  </div>
+  <div id="advancedTAResults" class="scroll-area" style="max-height:calc(100vh - 240px);">
+    <div class="adv-ta-empty">Enter a symbol above to run the full advanced-TA suite (SMC structure, Wyckoff, Ichimoku with multi-timeframe alignment, Fibonacci/Elliott, live order flow, harmonic patterns). This is the on-demand deep tier — the lighter-weight versions of these same frameworks already feed into every Perps composite score automatically.</div>
+  </div>
+</div>
+
+<!-- ── FUNDAMENTALS ───────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-fundamentals">
+  <div class="card-hdr" style="padding:0 0 14px;flex-wrap:wrap;gap:10px;">
+    <span class="card-title">Universal Fundamentals</span>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <input class="inp compact" id="fundSymInput" placeholder="AAPL · BTC · EUR/USD" style="width:170px;" onkeydown="if(event.key==='Enter')renderFundamentals(this.value)"/>
+      <select class="inp compact" id="fundTypeSelect">
+        <option value="auto">Auto type</option>
+        <option value="stock">Stock</option>
+        <option value="crypto">Crypto</option>
+        <option value="forex">Forex</option>
+      </select>
+      <select class="inp compact" id="fundSymSelect" onchange="if(this.value){document.getElementById('fundSymInput').value=this.value;renderFundamentals(this.value);}">
+        <option value="">Quick pick…</option>
+      </select>
+      <button class="btn-sm" onclick="renderFundamentals(document.getElementById('fundSymInput').value)">Load</button>
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Stocks · Crypto · Forex</span>
+    </div>
+  </div>
+  <div id="fundamentalsPanel"><div style="padding:24px;text-align:center;font-family:var(--mono);font-size:13px;color:var(--muted);">Enter any symbol above. The server walks the source fallback chain; add free API keys in Tools → ⚙️ Settings for deeper data.</div></div>
+</div>
+
+<!-- ── P&L CALENDAR ───────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-pnlcal">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">P&amp;L Performance Calendar</span>
+    <span class="card-hint">Built from real portfolio snapshots stored locally</span>
+  </div>
+  <div id="pnlCalendar"></div>
+</div>
+
+
+<!-- ── MONTE CARLO ────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-montecarlo">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">Monte Carlo Simulator</span>
+    <span class="card-hint">500 paths from real price history</span>
+  </div>
+  <div class="card" style="margin-bottom:16px;">
+    <div class="mc-form-grid">
+      <div><label style="font-family:var(--mono);font-size:11px;color:var(--muted);" for="mcYears">Horizon (years)</label>
+        <input class="inp" id="mcYears" type="number" value="1" min="0.25" max="10" step="0.25" style="margin-top:4px;"/></div>
+      <div><label style="font-family:var(--mono);font-size:11px;color:var(--muted);" for="mcSims">Simulations</label>
+        <select class="inp" id="mcSims" style="margin-top:4px;">
+          <option value="200">200 (fast)</option><option value="500" selected>500</option><option value="1000">1000 (slow)</option>
+        </select></div>
+      <button class="btn-primary" style="padding:11px 20px;" onclick="runMonteCarlo()">▶ Run</button>
+    </div>
+  </div>
+  <div id="mcResults"></div>
+</div>
+
+<!-- ── TRENDING ───────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-trending">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">🔥 Trending Assets</span>
+    <div style="display:flex;gap:10px;align-items:center;">
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Top gainers &amp; losers — Crypto + Stocks — one-click add to watchlist</span>
+      <button class="btn-sm" onclick="fetchTrending()">⟳ Refresh</button>
+    </div>
+  </div>
+  <div id="trendingPanel"></div>
+</div>
+
+<!-- ── SETTINGS (key vault, sources, health) ───────────────────────────────── -->
+<div class="tab-panel" id="tab-settings">
+  <div class="card-hdr" style="padding:0 0 14px;">
+    <span class="card-title">⚙️ Settings — API Keys, Sources &amp; Health</span>
+    <span class="card-hint">Server-side key vault · localhost only</span>
+  </div>
+  <div id="settingsRoot"><div class="settings-empty">Open Settings to load API key configuration…</div></div>
+</div>
+
+</div><!-- end tab-container -->
+
+<!-- ═══ ASSET CHART MODAL ═════════════════════════════════════════════════════ -->
+<div id="assetChartModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="assetChartTitle">
+  <div class="modal-box chart-modal-box" id="assetChartBox">
+    <div class="modal-hdr chart-hdr">
+      <div class="chart-title-wrap"><div class="modal-title" id="assetChartTitle">—</div><div id="assetChartMeta" style="margin-top:6px;"></div></div>
+      <div class="chart-ctrls" role="toolbar" aria-label="Chart controls">
+        <div class="chart-int-group" role="group" aria-label="Timeframe">
+          <button type="button" class="chart-int-btn active" data-int="1h" onclick="changeChartInterval('1h', this)">1H</button>
+          <button type="button" class="chart-int-btn" data-int="4h" onclick="changeChartInterval('4h', this)">4H</button>
+          <button type="button" class="chart-int-btn" data-int="1d" onclick="changeChartInterval('1d', this)">1D</button>
+        </div>
+        <button type="button" class="chart-int-btn active" id="chartModeBtn" onclick="toggleChartMode()" aria-label="Toggle candlestick or line chart">🕯 Candle</button>
+        <button type="button" class="chart-int-btn" id="chartIndBtn" onclick="toggleIndicatorPanel()" aria-haspopup="true" aria-expanded="false" aria-controls="chartIndPanel">ƒ Indicators</button>
+        <button type="button" class="chart-int-btn" id="chartFullBtn" onclick="toggleChartFullscreen()" aria-pressed="false" title="Full-screen pro chart (F)">⛶ Full screen</button>
+        <button type="button" class="modal-close" onclick="closeAssetChart()" aria-label="Close chart">✕</button>
+      </div>
+    </div>
+    <div id="chartIndPanel" class="chart-ind-panel" hidden aria-label="Chart indicators"></div>
+    <div class="ind-legend" id="chartLegend"></div>
+    <div class="chart-body">
+      <div class="chart-main-col">
+        <div class="chart-canvas-wrap" id="chartMainWrap">
+          <canvas id="assetMainChart"></canvas>
+          <div class="chart-loading" id="chartLoading" hidden></div>
+        </div>
+        <div class="chart-panes-scroll" id="chartPanesScroll">
+          <div class="chart-sub-panes" id="chartSubPanes">
+            <div class="chart-pane" id="pane-rsi">
+              <div class="chart-pane-lbl"><span style="color:var(--muted);letter-spacing:.1em;">RSI 14</span><span style="color:#9945ff;">━ RSI</span><span style="color:var(--muted);font-size:9px;">70 overbought / 30 oversold</span></div>
+              <div class="chart-sub-wrap"><canvas id="assetRsiChart"></canvas></div>
+            </div>
+            <div class="chart-pane" id="pane-macd">
+              <div class="chart-pane-lbl"><span style="color:var(--muted);letter-spacing:.1em;">MACD 12/26/9</span><span style="color:#0096ff;">━ MACD</span><span style="color:#f5a623;">━ Signal</span><span style="color:var(--muted);font-size:9px;">histogram</span></div>
+              <div class="chart-sub-wrap"><canvas id="assetMacdChart"></canvas></div>
+            </div>
+          </div>
+          <div class="chart-sub-panes" id="assetExtraPanes"></div>
+        </div>
+      </div>
+      <aside class="chart-side">
+        <div class="signals-hdr">TA Signals &amp; Bias</div>
+        <div id="assetSignals"></div>
+      </aside>
+    </div>
+    <div class="chart-foot">
+      <div>Crypto: Binance → Bybit fallback · Stocks: Yahoo Finance · Forex: ECB Frankfurter · Indicators: local TA (no key)</div>
+      <div>Not financial advice</div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ MODALS ════════════════════════════════════════════════════════════════ -->
+<div id="alertModal" class="modal hidden">
+  <div class="modal-box" style="width:360px;">
+    <div class="modal-title" style="margin-bottom:16px;">Create Price Alert</div>
+    <input class="inp" id="alertSymbol" placeholder="Symbol (e.g. BTC)" style="margin-bottom:10px;"/>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+      <select class="inp" id="alertDir"><option value="above">Price Above ▲</option><option value="below">Price Below ▼</option></select>
+      <input class="inp" id="alertPrice" placeholder="Target Price" type="number"/>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <button class="btn-primary" onclick="createAlert()">Set Alert</button>
+      <button class="btn-danger" onclick="closeAlertModal()">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<div id="addWatchModal" class="modal hidden">
+  <div class="modal-box" style="width:360px;">
+    <div class="modal-title" style="margin-bottom:16px;">Add to Watchlist</div>
+    <select class="inp" id="wType" style="margin-bottom:10px;"><option value="stock">Stock/ETF</option><option value="crypto">Crypto</option><option value="forex">Forex</option></select>
+    <input class="inp" id="wSym"   placeholder="Symbol" style="margin-bottom:8px;"/>
+    <input class="inp" id="wName"  placeholder="Name (optional)" style="margin-bottom:8px;"/>
+    <input class="inp" id="wPrice" placeholder="Price" type="number" style="margin-bottom:10px;"/>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <button class="btn-primary" onclick="addToWatchlist()">Add</button>
+      <button class="btn-ghost"   onclick="closeAddWatchModal()">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<div id="manualTradeModal" class="modal hidden">
+  <div class="modal-box" style="width:400px;">
+    <div class="modal-title" style="margin-bottom:16px;">Log Trade Manually</div>
+    <select class="inp" id="mtAction" style="margin-bottom:8px;"><option value="BUY">BUY</option><option value="SELL">SELL</option><option value="SHORT">SHORT</option><option value="COVER">COVER</option></select>
+    <select class="inp" id="mtType"   style="margin-bottom:8px;"><option value="stock">Stock</option><option value="crypto">Crypto</option><option value="forex">Forex</option></select>
+    <input class="inp" id="mtSym"   placeholder="Symbol" style="margin-bottom:8px;"/>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+      <input class="inp" id="mtQty"   placeholder="Quantity" type="number"/>
+      <input class="inp" id="mtPrice" placeholder="Price"    type="number"/>
+    </div>
+    <input class="inp" id="mtNote"  placeholder="Notes (optional)" style="margin-bottom:10px;"/>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <button class="btn-primary" onclick="logManualTrade()">Log Trade</button>
+      <button class="btn-ghost"   onclick="closeManualTradeModal()">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ SCRIPTS ══════════════════════════════════════════════════════════════ -->
+<script src="src/data.js"></script>
+<script src="src/env.js"></script>
+<script src="src/utils.js"></script>
+<script src="src/dataHealth.js"></script>
+<script src="src/realtime.js"></script>
+<script src="src/indicators.js"></script>
+<!-- Advanced TA suite — must load after realtime.js (apiFetch/BINANCE_BASE) and before perps.js/expert.js use it -->
+<script src="src/ta/taUtils.js"></script>
+<script src="src/ta/structure.js"></script>
+<script src="src/ta/wyckoff.js"></script>
+<script src="src/ta/ichimoku.js"></script>
+<script src="src/ta/fibWave.js"></script>
+<script src="src/ta/orderflow.js"></script>
+<script src="src/ta/harmonics.js"></script>
+<script src="src/ta/advancedTA.js"></script>
+<script src="src/advancedTAPanel.js"></script>
+<script src="src/portfolio.js"></script>
+<script src="src/charts.js"></script>
+<script src="src/news.js"></script>
+<script src="src/converter.js"></script>
+<script src="src/alerts.js"></script>
+<script src="src/ticker.js"></script>
+<script src="src/assetChart.js"></script>
+<script src="src/cockpit.js"></script>
+<script src="src/heatmap.js"></script>
+<script src="src/screener.js"></script>
+<script src="src/globalMarkets.js"></script>
+<script src="src/forex.js"></script>
+<script src="src/crypto.js"></script>
+<script src="src/perps.js"></script>
+<script src="src/dexscreen.js"></script>
+<script src="src/signalConfluence.js"></script>
+<script src="src/authClient.js"></script>
+<script src="src/alphaFeeds.js"></script>
+<script src="src/telegramSignals.js"></script>
+<script src="src/expert.js"></script>
+<script src="src/tradingview.js"></script>
+<script src="src/backtester.js"></script>
+<script src="src/lab.js"></script>
+<script src="src/labBuilder.js"></script>
+<script src="src/labResults.js"></script>
+<script src="src/labReport.js"></script>
+<script src="src/labLive.js"></script>
+<script src="src/macro.js"></script>
+<script src="src/macroNews.js"></script>
+<script src="src/patterns.js"></script>
+<script src="src/fundamentals.js"></script>
+<script src="src/pnlHistory.js"></script>
+<script src="src/telegram.js"></script>
+<script src="src/montecarlo.js"></script>
+<script src="src/trending.js"></script>
+<script src="src/analytics.js"></script>
+<script src="src/settings.js"></script>
+<script src="src/main.js"></script>
+<script>if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});</script>
+</body>
+</html>

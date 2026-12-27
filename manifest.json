@@ -1,0 +1,20 @@
+{
+  "name": "NEXUS Portfolio Dashboard",
+  "short_name": "NEXUS",
+  "description": "Professional real-time portfolio dashboard for stocks, forex and crypto",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080b0f",
+  "theme_color": "#00d4aa",
+  "orientation": "any",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ],
+  "categories": ["finance", "productivity"],
+  "shortcuts": [
+    { "name": "Overview", "url": "/?tab=overview", "description": "Portfolio overview" },
+    { "name": "Markets",  "url": "/?tab=markets",  "description": "Global market data" },
+    { "name": "News",     "url": "/?tab=news",     "description": "Market news feed" }
+  ]
+}

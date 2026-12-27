@@ -1,0 +1,81 @@
+{
+  "signalEngine": {
+    "enabled": false,
+
+    "taSource": {
+      "enabled": false,
+      "symbols": ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "AVAX", "LINK", "LTC", "DOT", "ARB", "OP", "SUI", "NEAR"],
+      "timeframe": "1h",
+      "scanIntervalMs": 300000,
+      "minNetConfluence": 3,
+      "minAdx": 20,
+      "atrStopMult": 1.5,
+      "atrTpMult": 3.0,
+      "maxLeverage": 10,
+      "suggestLeverage": 5,
+      "cooldownMs": 2700000,
+      "streakLookbackMs": 86400000,
+      "streakThreshold": 3,
+      "streakCooldownMs": 86400000,
+      "sizing": {
+        "method": "kelly",
+        "fixedSizePct": 2,
+        "minTradesForKelly": 20,
+        "kellyFraction": 0.5,
+        "maxSizePct": 5,
+        "minSizePct": 0.5
+      },
+      "limits": {
+        "maxProposalsPerCoinPerDay": 3,
+        "maxProposalsPerDayTotal": 10
+      },
+      "autoDiscover": {
+        "enabled": false,
+        "topN": 15,
+        "refreshMs": 1800000
+      }
+    },
+
+    "outcomeResolver": {
+      "enabled": true,
+      "pollIntervalMs": 300000,
+      "maxAgeMs": 1209600000,
+      "breakeven": {
+        "enabled": true,
+        "triggerR": 0.5,
+        "feeBufferPct": 0.001
+      }
+    }
+  },
+
+  "telegram": {
+    "apiId": 12345,
+    "apiHash": "your_api_hash_from_my.telegram.org",
+    "sessionFile": "session.txt"
+  },
+
+  "channels": [
+    "crypto_signal_channel1",
+    "crypto_signals_daily"
+  ],
+
+  "notification": {
+    "botToken": "your_bot_token_from_botfather",
+    "chatId": 123456789
+  },
+
+  "filters": {
+    "excludePatterns": [
+      "admin|announcement|welcome|rules",
+      "target.*(hit|achieved|secured)",
+      "premium|dm now|join vip",
+      "good morning|how are you"
+    ],
+    "minConfidence": 0.8
+  },
+
+  "storage": {
+    "sqlitePath": "signals.db",
+    "retainProcessedDays": 30
+  }
+}

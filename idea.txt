@@ -1,0 +1,119 @@
+**Volume Lab, Part 2**
+
+Axiom pulled the candle chart off the left monitor and put a footprint on it. "Candles show where price went, boss man. Volume shows who paid for it." Part 1 was the edge stack. Part 2 is the volume stack: reading the effort behind price, not just the price.
+
+## The free data that makes it possible
+- **Binance publishes bulk trade history for USD-M futures:** [aggTrades, raw trades and klines as daily and monthly files, with checksums](https://github.com/binance/binance-public-data/). Klines include [taker buy volume, base and quote](https://github.com/binance/binance-public-data/), so you get historical delta and CVD for years with no key. I did not confirm that open-interest or liquidation history files are in that archive, so the recorder from Part 1 still covers those.
+- **Forex has no true volume.** Trading is over the counter, so OANDA and Dukascopy give tick volume (number of price updates), which is only a proxy. Every forex volume feature gets a "proxy volume" label, and it is weighted lower than crypto signals.
+
+## The volume features
+
+1. **Volume Profile engine.** Point of control, value area high and low, high-volume nodes and low-volume nodes, for sessions, weeks and any anchored range. Core setups:
+   - Acceptance vs rejection: price holds above the value area with volume (continuation) or fails back inside (fade).
+   - Fast moves through low-volume nodes.
+   - Untested prior points of control as magnets.
+2. **Anchored VWAP stack.** VWAPs anchored to swing points, huge-volume bars, listings, funding flips and news events. When several cluster in one price zone, that zone is a confluence level. It also shows the average cost of everyone who bought since a spike, so you can see who is underwater and where capitulation or a squeeze could start.
+3. **Footprint and delta by price.** Buy versus sell volume at each price in each bar, with:
+   - stacked imbalances;
+   - delta divergence;
+   - exhaustion (heavy volume at an extreme with no follow-through);
+   - absorption (aggression met by passive size).
+4. **Effort vs result scanner (Wyckoff volume logic).** Flags where volume and price disagree:
+   - high volume with a tiny range means absorption;
+   - a breakout on low volume means a trap;
+   - a climax bar means exhaustion.
+5. **Relative volume across every perp.** Volume is normalised by time of day (volume at 3am versus 3pm is not comparable), then ranked across Binance, Bybit and Hyperliquid every minute. It becomes a "where is money arriving" board and feeds the trending tab.
+6. **Volume + open-interest quadrants.** Price up with OI up and taker buying means new longs; price up with OI down means short covering (weak). A live classifier says who is driving the move.
+7. **Spot versus perp volume.** Spot-led moves tend to hold; perp-led moves driven by leverage tend to reverse. Track the ratio and CVD in each market. For small coins, add DEX volume and turnover against market cap.
+8. **Hidden-liquidity detection (needs the recorder).** Repeated fills at one price without the level draining suggest an iceberg order. Walls that appear and vanish are flagged as spoofing, and persistent walls are scored as real.
+9. **Liquidity sweep setups.** Equal highs and lows are where stops rest. A sweep with a volume spike and a quick reclaim is scored for reversal, with invalidation placed just beyond the wick.
+10. **Volume bars and dollar bars in the Lab.** Sample candles by traded volume or dollar value instead of time. This removes time-of-day noise and often gives cleaner statistics. It is a backtest option alongside your timeframes.
+11. **Forex session volume clock.** Typical tick-volume curves for London and New York, spread against volume, and alerts when liquidity is thin or surging.
+
+## How it plugs into what you have
+- **Volume columns for Python strategies**, like the funding and open-interest columns we added: `delta`, `cvd`, `rvol`, `poc`, `vah`, `val`, `vwap_anchor`, `absorption_flag`. Your own strategies can use them directly.
+- **Everything is backtested through the Lab** with your pass mark, Stage A and Stage B. A volume feature that doesn't survive is dropped.
+
+## The "gold finder": Smart Money Score
+One ranked list per mode. Each row combines relative-volume spike, absorption or exhaustion, OI behaviour, taker delta and profile acceptance. It shows:
+- an entry zone and an invalidation level;
+- the reasoning in plain words ("sold into a low-volume node with absorption, OI falling");
+- how that exact combination performed historically.
+
+Components are validated one by one before they are allowed into the score, so the score isn't a black box.
+
+## Suggested order
+1. Bulk loader for Binance trade and kline files, with cached daily files.
+2. Volume Profile, anchored VWAP and delta/CVD, with their strategy columns.
+3. Relative-volume scanner across all perps.
+4. Effort-versus-result and sweep setups, backtested.
+5. Smart Money Score and the gold board.
+6. Footprint chart and the recorder-based features (icebergs, depth).
+
+**Honest limits:** none of this guarantees gold, and crowded volume signals fade over time. Free data lacks full order-book history, so the recorder matters. Forex volume is a proxy.
+
+Start with steps 1 and 2 together? Tell me or reorder.
+
+Sources: [Binance public data](https://github.com/binance/binance-public-data/)
+**Edge Stack, Elite Tier**
+
+Axiom killed the Google tab and cracked his knuckles. "Fair hit, boss man. Basic is dead. Here's the stuff that actually moves P&L." None of this guarantees profit, and edges decay. Every idea below ships as a strategy that has to pass your Stage A and Stage B rules, so the ones that don't work get killed by the tool itself.
+
+## Start the clock now: a data recorder
+Free APIs don't keep liquidations, order-book depth, or taker flow history. A background recorder that saves them from today builds a private dataset nobody else has, and it takes months to mature. Ideas 1, 2 and 3 depend on it.
+
+## The ideas
+
+1. **Executable-edge engine for Telegram groups.** Most signal groups post after the move. NEXUS would pull each group's message history, timestamp every call against price, and simulate it with realistic delay, fees and slippage. Output: which groups are actually executable, which are post-pump posters, and which are consistently wrong (test fading them). Auto-trade is unlocked only for groups with positive net R after delay. This turns your Telegram feature from a gamble into a measured edge.
+2. **Liquidation map and cascade trading.** Rebuild where leveraged positions get forced out, from the public liquidation stream plus open-interest and leverage data. Trade the sweep of a dense level and the exhaustion after a cascade. Data: free exchange streams (recorded).
+3. **Order-flow reading.** Cumulative volume delta, absorption (heavy aggressive buying with no price progress) and book imbalance from free trade and depth streams. It shows who is trapped before price shows it.
+4. **Crowding index.** One score per perp combining funding, open-interest change, long/short ratio, taker imbalance and basis. Trade squeezes only when the crowd is extreme and price confirms. Testable in the Lab on the data you already download.
+5. **Edge-after-costs gate.** Every signal gets an expected edge minus fees, funding, spread and slippage for your size. If edge is under a multiple of cost, the trade is skipped. This alone can turn many losing setups positive, because fees eat most small edges. It also scores maker-versus-taker entries.
+6. **Portfolio risk engine.** Ten perps are often one BTC bet. The engine measures real correlation, counts effective independent positions, targets volatility, and cuts risk automatically when correlations spike. A risk engine like this usually helps more than another signal.
+7. **Regime gate learned from your own journal.** For each strategy, find the conditions where it works (volatility, trend strength, funding, session, news proximity) and trade only those. It is validated with walk-forward testing and a false-discovery guard (deflated Sharpe) so it doesn't fit noise. You test many strategies, and this guard shows which "winners" are luck.
+8. **Forex event-surprise model.** Measure how each event type (CPI, NFP, rate decisions) moves each pair after actual-versus-forecast surprises, then trade the drift or fade the spike. Add positioning extremes from the CFTC report and rate differentials from FRED as filters.
+9. **Cross-venue funding and lead-lag.** Rank funding gaps between Binance, Bybit and Hyperliquid for delta-neutral carry. Also measure which venue leads price discovery, to improve entry timing.
+10. **Trade autopsy and counterfactuals.** For every journaled trade, replay what would have happened with a different stop, target or exit time, using how far price moved for and against you. It suggests exit changes and checks them out-of-sample. A "strategy stress test" also reruns each strategy with added latency, fee shocks and data gaps to expose fragile edges.
+11. **Trending-coin quality filter.** Trending lists attract traps. Each coin is checked for perp availability, open-interest growth, funding, and whether your size can fill without moving price. A listing-pump playbook is backtested before it trades.
+
+## My picks by edge per effort
+1. Executable-edge for Telegram (fits what you're building).
+2. Edge-after-costs gate.
+3. Portfolio risk engine.
+4. Crowding index and liquidation map (needs the recorder running first).
+5. Regime gate with the false-discovery guard.
+
+**Honest limits:** free data has no deep order book history, many ideas fail their pass mark, and live fills are worse than paper. That is why demo comes first.
+
+**Start with:** the recorder plus the Telegram executable-edge engine? Tell me, or reorder the picks.
+**Cash-Out Engine, Bonus Round**
+
+Axiom tapped the desk twice. "Entries get the glory, boss man. Exits pay the rent." This round is about turning open profit into money you keep. MFE is how far a trade went in your favour before it closed.
+
+## Exits that read the market, not a fixed target
+1. **Volume-node targets.** Scale out at the next high-volume node, untested point of control, prior high or liquidation cluster ahead, since price tends to stall or react at those levels. Targets come from the volume profile and liquidity map, not round numbers.
+2. **Climax exit for the runner.** Take the first partial at 1R, then trail the rest. If a volume climax appears (huge volume, small progress), or CVD diverges from price, the runner is closed. You exit into the crowd instead of waiting for the reversal.
+3. **Structure trail.** The stop trails behind the latest confirmed swing or anchored VWAP instead of a fixed percentage. It lets winners breathe in trends and tightens in chop. A chandelier (volatility-based) trail is the fallback.
+4. **Profit ratchet.** Rules like "at +1R move to breakeven plus fees, at +2R lock +1R." They are set per strategy and tested in the Lab, because the wrong ratchet cuts winners short.
+5. **Time-decay exit.** If a trade hasn't moved within N candles, the trade idea is stale, so it closes or reduces. The right N comes from your journal's data.
+6. **Funding-aware exit.** On perps, a position that pays heavy funding while stalling gets trimmed before the next funding time.
+7. **Event exit.** Reduce or close before a high-impact event if the open profit is worth protecting, using the calendar already in NEXUS.
+
+## Learn your leaks
+8. **Give-back analysis.** For every journaled trade, compare MFE to realised profit. If you capture only 35% of the average run, the exit is the problem, not the entry. The tool replays alternative exits on your own trades and proposes the best, validated out-of-sample so it doesn't overfit.
+9. **Winner-vs-loser exit audit.** It shows which exit type earned the most (target, trail, time, manual), by strategy and by pair.
+
+## Protect the account
+10. **Daily profit lock.** After reaching a daily target or giving back a set share of the day's peak, the bot stops opening trades. Many good days are ruined by the afternoon.
+11. **Exchange-side exits.** Every live position keeps its stop and target on the exchange, so protection survives your PC sleeping. We already built this for entries.
+
+## Actually cashing out
+12. **Profit sweep rules.** For example: when equity grows 10% above its previous high, flag a withdrawal of 30–50% of the gain to a stablecoin or cold wallet. The point is keeping gains off an exchange (counterparty risk) and out of the next trade.
+13. **Payout tracker.** Records what you withdrew, when, and your net after fees, so you see real money out, not just paper equity. It also exports for accounting.
+14. **Drawdown-linked sizing.** After a withdrawal or a drawdown, size drops and rebuilds only as equity recovers.
+
+I'm not a financial or tax adviser, so check withdrawal and tax rules for your country.
+
+**Honest limits:** exits tuned on past data can overfit, and tighter trailing gives up trend profits. That is why each rule is backtested and demo-tested first.
+
+Next step: bundle this as Part 3 behind the volume work, starting with the volume-node targets and the give-back analysis, since both use data you already collect?
