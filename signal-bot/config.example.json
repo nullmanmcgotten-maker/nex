@@ -1,0 +1,18 @@
+{
+  "apiId": 0,
+  "apiHash": "",
+  "session": "signal-bot/nexus",
+  "engineUrl": "http://127.0.0.1:8787",
+  "venue": "binance-perp",
+  "ttlMinutes": 15,
+  "lookbackHours": 24,
+  "catchUpMinutes": 5,
+  "dedupeWindowHours": 24,
+  "concurrency": 8,
+  "costR": "0.05",
+  "statePath": "signal-bot/state.json",
+  "secretsPath": "data/secrets.json",
+  "groups": [
+    { "id": -1001234567890, "name": "example signals group", "enabled": true }
+  ]
+}

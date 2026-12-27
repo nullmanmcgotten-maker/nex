@@ -126,30 +126,16 @@
       ${s.open.length ? `<div class="lab-lbl" style="margin:10px 0 4px">Open positions</div><div class="lab-scroll"><table class="lab-table"><thead><tr><th>Pair</th><th>Side</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Target</th><th class="num">P&amp;L % of margin</th></tr></thead><tbody>${s.open.map(o => `<tr><td>${E(o.pair)}</td><td>${E(o.side)}</td><td class="num">${f2(o.entry, o.entry < 1 ? 5 : 2)}</td><td class="num">${o.stop ? f2(o.stop, o.stop < 1 ? 5 : 2) : '—'}</td><td class="num">${o.takeProfit ? f2(o.takeProfit, 2) : '—'}</td><td class="num">${sgn(o.unrealizedPct)}</td></tr>`).join('')}</tbody></table></div>` : ''}
       ${s.pending.length ? `<div class="lab-lbl" style="margin:10px 0 4px">Orders for the next candle open</div><div class="lab-scroll"><table class="lab-table"><thead><tr><th>Pair</th><th>Action</th><th>Side</th><th class="num">Live open</th><th class="num">Stop</th><th class="num">Target</th></tr></thead><tbody>${s.pending.map(p => `<tr><td>${E(p.pair)}</td><td>${E(p.action)}</td><td>${E(p.side || '')}</td><td class="num">${p.formingOpen ? f2(p.formingOpen, 2) : '—'}</td><td class="num">${p.stop ? f2(p.stop, 2) : '—'}</td><td class="num">${p.takeProfit ? f2(p.takeProfit, 2) : '—'}</td></tr>`).join('')}</tbody></table></div>` : ''}
       ${s.trades.length ? `<div class="lab-lbl" style="margin:10px 0 4px">Latest closed trades</div><div class="lab-scroll" style="max-height:220px"><table class="lab-table"><thead><tr><th>Pair</th><th>Side</th><th>Closed</th><th class="num">P&amp;L</th><th class="num">%</th><th>Reason</th></tr></thead><tbody>${s.trades.slice().reverse().slice(0, 30).map(t => `<tr><td>${E(t[2])}</td><td>${E(t[3])}</td><td>${when(t[1])}</td><td class="num">${sgn(t[6])}</td><td class="num">${sgn(t[7])}</td><td>${E(t[8])}</td></tr>`).join('')}</tbody></table></div>` : ''}
-      ${(s.warnings || []).length ? `<ul class="lab-warnlist">${s.warnings.map(w => `<li>⚠ ${E(w)}</li>`).join('')}</ul>` : ''}
-      <div class="lab-row" style="margin-top:10px"><button class="lab-btn ghost sm" data-act="liveArmForm" data-id="${a.id}">Real orders…</button></div></div>`;
+      ${(s.warnings || []).length ? `<ul class="lab-warnlist">${s.warnings.map(w => `<li>⚠ ${E(w)}</li>`).join('')}</ul>` : ''}</div>`;
   }
   function drawPaper(s) {
     const c = document.getElementById('ppEq'); if (!c || typeof Chart === 'undefined' || !s.curve.length) return;
     L.charts.push(new Chart(c, { type: 'line', data: { datasets: [{ data: s.curve.map(p => ({ x: p[0], y: p[1] })), borderColor: '#00d4aa', borderWidth: 1.6, pointRadius: 0 }] }, options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } }, scales: { x: { type: 'linear', ticks: { color: '#8a94a6', callback: v => new Date(v).toISOString().slice(5, 10) } }, y: { ticks: { color: '#8a94a6' } } } } }));
   }
   function liveCard(lv) {
-    const arm = ST.armFor, accs = Object.entries(lv.accounts || {});
-    return `<div class="lab-card" style="border-color:rgba(245,166,35,.5)"><h3>Real orders <span class="lab-badge ${lv.halted ? 'bad' : lv.available ? 'warn' : ''}">${lv.halted ? 'HALTED' : lv.available ? (lv.net === 'mainnet' ? 'MAINNET ENABLED' : 'TESTNET ENABLED') : 'OFF'}</span></h3>
-      <div class="lab-note">Binance USDⓈ-M perpetuals only. <b>Off by default.</b> Dry-run (log only) works without keys. Real orders need the server started with <code>NEXUS_LIVE=1</code> plus <code>NEXUS_BINANCE_KEY</code> and <code>NEXUS_BINANCE_SECRET</code> in its environment; keys are never stored or shown here. It uses the Binance <b>testnet</b> unless you also set <code>NEXUS_LIVE_NET=mainnet</code>. Every entry gets an exchange-side stop-loss; a daily loss limit, the kill switch or a file named <code>KILL</code> in the live folder cancels orders and closes positions. No guarantee of profit.</div>
-      ${lv.halted ? `<div class="lab-warnlist"><li>⚠ Halted: ${E(lv.halted)}</li></div><button class="lab-btn sm" data-act="liveReset">Clear halt</button>` : ''}
-      <div class="lab-row" style="margin-top:8px"><button class="lab-btn danger" data-act="liveKill">⛔ KILL SWITCH — cancel orders, close everything, halt</button></div>
-      ${arm ? `<div class="lab-card" style="margin-top:10px"><h3>Arm “${E((ST.paper.find(p => p.id === arm) || {}).name || arm)}”</h3>
-        <div class="lab-row"><div class="lab-field"><label for="lv_mode">Mode</label><select id="lv_mode"><option value="dry">Dry-run (log only)</option><option value="real" ${lv.available ? '' : 'disabled'}>Real orders (${E(lv.net || 'testnet')})</option></select></div>
-          <div class="lab-field" style="max-width:150px"><label for="lv_pos">Max per position (USD)</label><input id="lv_pos" type="number" value="${(lv.defaults || {}).maxPositionUsd || 100}"></div>
-          <div class="lab-field" style="max-width:150px"><label for="lv_open">Max open positions</label><input id="lv_open" type="number" value="${(lv.defaults || {}).maxOpenPositions || 3}"></div>
-          <div class="lab-field" style="max-width:160px"><label for="lv_loss">Max daily loss %</label><input id="lv_loss" type="number" step="0.5" value="${(lv.defaults || {}).maxDailyLossPct || 3}"></div>
-          <div class="lab-field" style="max-width:120px"><label for="lv_lev">Leverage</label><input id="lv_lev" type="number" min="1" max="20" value="1"></div></div>
-        <div class="lab-field"><label for="lv_conf">Type <code>${E(lv.confirmPhrase || '')}</code> to confirm</label><input id="lv_conf" autocomplete="off"></div>
-        <div class="lab-row" style="margin-top:8px"><button class="lab-btn" data-act="liveArm" data-id="${E(arm)}">Arm</button><button class="lab-btn ghost" data-act="liveArmCancel">Cancel</button></div></div>` : ''}
-      ${accs.length ? `<div class="lab-lbl" style="margin:12px 0 4px">Armed accounts</div>${accs.map(([id, a]) => `<div class="lab-row" style="align-items:center"><span>${E((ST.paper.find(p => p.id === id) || {}).name || id)} — <b>${a.armed ? (a.dryRun ? 'DRY-RUN' : 'LIVE') : 'disarmed'}</b> <span class="lab-dim">max $${a.limits.maxPositionUsd}/position, ${a.limits.maxOpenPositions} open, ${a.limits.maxDailyLossPct}% daily loss</span></span>${a.armed ? `<button class="lab-btn ghost sm" data-act="liveDisarm" data-id="${E(id)}">Disarm</button>` : ''}</div>`).join('')}` : ''}
-      ${(lv.positions || []).length ? `<div class="lab-lbl" style="margin:12px 0 4px">Positions opened by NEXUS</div><div class="lab-scroll"><table class="lab-table"><thead><tr><th>Symbol</th><th>Side</th><th class="num">Qty / USD</th><th class="num">Stop</th><th class="num">Target</th><th>Status</th></tr></thead><tbody>${lv.positions.map(p => `<tr><td>${E(p.symbol)}</td><td>${E(p.side)}</td><td class="num">${E(p.qty || '$' + p.notional)}</td><td class="num">${p.stop ? f2(p.stop, 2) : '—'}</td><td class="num">${p.takeProfit ? f2(p.takeProfit, 2) : '—'}</td><td>${E(p.status)}</td></tr>`).join('')}</tbody></table></div>` : ''}
-      ${(lv.events || []).length ? `<div class="lab-lbl" style="margin:12px 0 4px">Activity</div><div class="lab-scroll" style="max-height:200px;font-family:var(--mono);font-size:11px">${lv.events.slice(0, 40).map(e => `<div class="${e.level === 'error' ? 'lab-neg' : e.level === 'warn' ? '' : 'lab-dim'}">${when(e.t)} ${E(e.msg)}</div>`).join('')}</div>` : ''}</div>`;
+    return `<div class="lab-card" style="border-color:rgba(245,166,35,.5)"><h3>Real orders <span class="lab-badge warn">MOVED TO ENGINE</span></h3>
+      <div class="lab-note">Legacy direct order execution in the Lab is retired so two systems never trade one account. Fresh paper signals are bridged to the Rust <b>Execution Engine</b>, which owns the risk gate, sizing, stop protection, ledger, reconciler and kill switch. Open <b>📡 Trade Signals → ⚙ Execution Engine</b> for status, approvals, manual tickets and the kill switch. Engine API keys stay server-side in the engine environment (<code>NEXUS_BINANCE_KEY</code>/<code>NEXUS_BINANCE_SECRET</code> or <code>NEXUS_OANDA_TOKEN</code>/<code>NEXUS_OANDA_ACCOUNT</code>).</div>
+      ${(lv.events || []).length ? `<div class="lab-lbl" style="margin:12px 0 4px">Activity</div><div class="lab-scroll" style="max-height:200px;font-family:var(--mono);font-size:11px">${lv.events.slice(0, 40).map(e => `<div class="${e.level === "error" ? "lab-neg" : e.level === "warn" ? "" : "lab-dim"}">${when(e.t)} ${E(e.msg)}</div>`).join("")}</div>` : ""}</div>`;
   }
 
   // ── events ──────────────────────────────────────────────────────────
@@ -186,17 +172,6 @@
       if (a === 'paperTick') { toast('Refreshing…'); const r = await api('POST', '/paper/tick', { id }); if (r.lastError) toast(r.lastError, true); return L.render(); }
       if (a === 'paperToggle') { await api('POST', '/paper/status', { id, status: t.dataset.s }); return L.render(); }
       if (a === 'paperDel') { if (!confirm('Delete this paper account and its history?')) return; await api('POST', '/paper/delete', { id }); if (ST.paperOpen === id) ST.paperOpen = null; return L.render(); }
-      if (a === 'liveArmForm') { ST.armFor = id; return L.render(); }
-      if (a === 'liveArmCancel') { ST.armFor = null; return L.render(); }
-      if (a === 'liveArm') {
-        const real = val('lv_mode') === 'real';
-        if (real && !confirm('This will place REAL orders on Binance (' + ((ST.live || {}).net || 'testnet') + ') using your API keys. Losses are possible. Continue?')) return;
-        await api('POST', '/live/arm', { paperId: id, confirm: val('lv_conf'), dryRun: !real, maxPositionUsd: +val('lv_pos'), maxOpenPositions: +val('lv_open'), maxDailyLossPct: +val('lv_loss'), leverage: +val('lv_lev') || 1 });
-        ST.armFor = null; toast(real ? 'Armed for real orders.' : 'Armed in dry-run.'); return L.render();
-      }
-      if (a === 'liveDisarm') { await api('POST', '/live/disarm', { paperId: id }); return L.render(); }
-      if (a === 'liveKill') { if (!confirm('Cancel all orders, close all positions and halt?')) return; await api('POST', '/live/kill', {}); toast('Halted.'); return L.render(); }
-      if (a === 'liveReset') { await api('POST', '/live/reset', {}); return L.render(); }
     } catch (e) { toast(e.message, true); }
   });
   // auto-refresh the paper view every 30s while it is open

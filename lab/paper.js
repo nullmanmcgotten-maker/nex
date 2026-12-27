@@ -126,7 +126,10 @@ function createPaper({ store, library, runner, dataDir, now = () => Date.now() }
     for (const a of all()) {
       if (a.status !== 'running' || !a.snapshot) continue;
       const verdict = latestVerdict(a.strategyId);
-      for (const p of a.snapshot.pending) if (p.action === 'enter') out.push({ id: `${a.id}:${p.pair}:${p.signalT}`, account: a.id, strategy: a.strategyName, pair: p.pair, side: p.side, tf: a.tf, signalT: p.signalT, signalClose: p.refPrice, entry: p.formingOpen || p.refPrice, entryIsLive: p.formingOpen != null, stop: p.stop, takeProfit: p.takeProfit, expiresAt: p.expiresAt, verdict });
+      for (const p of a.snapshot.pending) if (p.action === 'enter') {
+        const tgt = (a.targets || []).find(t => bridge.pairName(t.exchange, t.market, t.symbol) === p.pair) || {};
+        out.push({ id: `${a.id}:${p.pair}:${p.signalT}`, account: a.id, strategyId: a.strategyId, strategy: a.strategyName, exchange: tgt.exchange || null, market: tgt.market || null, symbol: tgt.symbol || null, pair: p.pair, side: p.side, tf: a.tf, signalT: p.signalT, signalClose: p.refPrice, entry: p.formingOpen || p.refPrice, entryIsLive: p.formingOpen != null, stop: p.stop, takeProfit: p.takeProfit, expiresAt: p.expiresAt, verdict });
+      }
     }
     return out.sort((x, y) => y.signalT - x.signalT);
   }

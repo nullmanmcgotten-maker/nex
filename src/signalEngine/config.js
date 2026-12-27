@@ -46,17 +46,16 @@ function validate(cfg) {
     if (!cfg.telegram.apiId) errs.push('telegram.apiId is required when channels are configured');
     if (!cfg.telegram.apiHash) errs.push('telegram.apiHash is required when channels are configured');
   }
-  if (cfg.signalEngine.enabled && (wantsChannelWatching || cfg.signalEngine.taSource.enabled)) {
-    if (!cfg.notification.botToken) errs.push('notification.botToken is required when watching channels or taSource is enabled');
-    if (!cfg.notification.chatId) errs.push('notification.chatId is required when watching channels or taSource is enabled');
+  if (cfg.signalEngine.enabled && wantsChannelWatching) {
+    if (!cfg.notification.botToken) errs.push('notification.botToken is required when watching channels');
+    if (!cfg.notification.chatId) errs.push('notification.chatId is required when watching channels');
   }
   if (cfg.signalEngine.taSource.enabled) {
     if (!cfg.signalEngine.taSource.symbols.length) {
       errs.push('signalEngine.taSource.symbols: at least one symbol is required when taSource.enabled is true');
     }
-    if (!cfg.notification.botToken || !cfg.notification.chatId) {
-      errs.push('notification.botToken/chatId are required when taSource.enabled is true — TA-generated proposals still go through the same Telegram Approve/Reject gate');
-    }
+    // TA proposals are bridged straight to the Rust engine (source "nexus-ta");
+    // the Telegram bot is only an optional alert channel, no longer required.
   }
   for (let i = 0; i < cfg.filters.excludePatterns.length; i++) {
     try { new RegExp(cfg.filters.excludePatterns[i], 'i'); }

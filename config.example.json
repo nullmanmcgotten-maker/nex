@@ -48,20 +48,9 @@
     }
   },
 
-  "telegram": {
-    "apiId": 12345,
-    "apiHash": "your_api_hash_from_my.telegram.org",
-    "sessionFile": "session.txt"
-  },
-
-  "channels": [
-    "crypto_signal_channel1",
-    "crypto_signals_daily"
-  ],
-
   "notification": {
-    "botToken": "your_bot_token_from_botfather",
-    "chatId": 123456789
+    "botToken": "",
+    "chatId": 0
   },
 
   "filters": {

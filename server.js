@@ -10,8 +10,20 @@ const zlib  = require('zlib');
 const { describeError } = require('./src/httpJson');
 const { createLabApi } = require('./lab/api');
 const { createResearch } = require('./src/research');
+const { createEngineClient, DEFAULT_BASE_URL } = require('./src/engineClient');
+const { createEngineRoutes } = require('./src/engineRoutes');
 const research = createResearch({ dataDir: path.join(__dirname, 'data') });
-const lab = createLabApi({ forexHistory: (q) => research.getForexHistory(q) });
+// The Rust engine owns order execution (engine/, 127.0.0.1:8787). Node only
+// proxies status/signals/approvals/kill/modes to it; the shared secret stays
+// server-side. If NEXUS_ENGINE_URL is misconfigured we keep the rest of
+// Nexus running and let the engine panel report the problem.
+let engineClient;
+try { engineClient = createEngineClient(); } catch (e) {
+  console.error('[engine] bad configuration:', e.message);
+  engineClient = createEngineClient({ baseUrl: DEFAULT_BASE_URL });
+}
+const engineRoutes = createEngineRoutes({ client: engineClient });
+const lab = createLabApi({ forexHistory: (q) => research.getForexHistory(q), engineClient });
 lab.startScheduler();
 
 const PORT = process.env.PORT && isNaN(Number(process.env.PORT)) ? process.env.PORT : (Number(process.env.PORT) || 3000);   // env PORT lets hosts (Passenger, PM2, Docker) choose
@@ -448,6 +460,7 @@ const server = http.createServer((req, res) => {
 
     if (p.startsWith('/api/research/')) return research.handle(req, res, p);  // loopback-only; see src/research.js
     if (p.startsWith('/api/lab/')) return lab.handle(req, res, p);   // loopback-only; see lab/api.js
+    if (p.startsWith('/api/engine/')) return engineRoutes.handle(req, res, p);  // loopback-only; see src/engineRoutes.js
 
     const user = auth.attachUser(req); // null if not logged in / session expired
 
@@ -496,6 +509,7 @@ server.listen(PORT, () => {
   ║                                                       ║
   ║   /api/news?url=<rss>   RSS scraper (server-side)    ║
   ║   /api/research/*       Key vault, sources, data     ║
+  ║   /api/engine/*         Rust execution engine proxy  ║
   ║   /proxy?url=<api>      Generic CORS proxy           ║
   ║   PWA installable via browser address bar            ║
   ╚═══════════════════════════════════════════════════════╝`);

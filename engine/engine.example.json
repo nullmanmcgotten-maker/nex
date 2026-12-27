@@ -1,0 +1,34 @@
+{
+  "venue": "binance-perp",
+  "mode": "testnet",
+  "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+  "timeframe": "5m",
+  "strategy": "",
+  "risk": {
+    "riskPct": "0.5",
+    "maxPositionUsd": "100",
+    "maxOpen": 3,
+    "maxSameDirection": 2,
+    "maxTotalExposureUsd": "300",
+    "maxDailyLossPct": "3",
+    "maxDrawdownPct": "6",
+    "maxSpreadPct": "0.10",
+    "maxPriceMovePct": "1.0",
+    "maxLeverage": "2"
+  },
+  "modes": {
+    "telegram:*": "shadow",
+    "strategy:*": "paper",
+    "nexus-ta": "shadow",
+    "manual": "auto"
+  },
+  "auto_small_factor": "0.25",
+  "addr": "127.0.0.1:8787",
+  "db_path": "data/engine/engine.db",
+  "kill_file": "data/engine/KILL",
+  "ws_enabled": true,
+  "ws_interval": "1m",
+  "reconcile_interval_ms": 5000,
+  "risk_interval_ms": 5000,
+  "unknown_grace_ms": 5000
+}

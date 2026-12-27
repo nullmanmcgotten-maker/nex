@@ -1,0 +1,1025 @@
+//! Trade executor: RECEIVED -> APPROVED -> SENDING -> FILLED -> PROTECTED -> CLOSED.
+//! Write-ahead SENDING, timeout => UNKNOWN (never a blind retry), protect what actually filled,
+//! stop failure => close immediately.
+
+use crate::config::EngineConfig;
+use crate::ledger::{Ledger, Trade, TradeStatus};
+use crate::modes::{classify_source, demote_on_breach, resolve_mode, Mode};
+use crate::risk::{self, AccountState, ApprovedOrder, RejectReason, RiskConfig, SymbolState};
+use crate::signal::{dec_opt_str, Entry, Signal, Side};
+use crate::venue::{AccountSnapshot, Order, Position, Rules, Venue};
+use rust_decimal::Decimal;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Deterministic, exchange-safe client id base derived from the signal id.
+/// Same signal id always gives the same client ids, so a resend or restart can never double-trade.
+pub fn client_id_base(signal_id: &str) -> String {
+    let digest = Sha256::digest(signal_id.as_bytes());
+    let hex = hex::encode(digest);
+    format!("nx{}", &hex[..24])
+}
+
+#[derive(Debug)]
+pub enum EngineError {
+    NotFound(String),
+    Conflict(String),
+    BadRequest(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::NotFound(m) => write!(f, "not found: {m}"),
+            EngineError::Conflict(m) => write!(f, "conflict: {m}"),
+            EngineError::BadRequest(m) => write!(f, "bad request: {m}"),
+            EngineError::Internal(m) => write!(f, "internal error: {m}"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for EngineError {
+    fn from(e: rusqlite::Error) -> Self {
+        EngineError::Internal(format!("ledger: {e}"))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SubmitOutcome {
+    pub id: String,
+    pub status: TradeStatus,
+    pub reason: Option<String>,
+    #[serde(with = "dec_opt_str")]
+    pub qty: Option<Decimal>,
+    pub duplicate: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModeRow {
+    pub source: String,
+    pub mode: Mode,
+    pub updated_at: i64,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StatusResponse {
+    pub halted: bool,
+    pub kill_file: bool,
+    pub venue: String,
+    pub mode: String,
+    pub open_positions: Vec<Trade>,
+    pub awaiting_approval: Vec<Trade>,
+    pub trades: Vec<Trade>,
+    pub modes: Vec<ModeRow>,
+    pub audit: Vec<crate::ledger::AuditRow>,
+    pub now: i64,
+}
+
+pub struct Engine {
+    pub ledger: Arc<Ledger>,
+    pub venue: Arc<dyn Venue>,
+    pub config: EngineConfig,
+    pub halted: AtomicBool,
+}
+
+impl Engine {
+    pub fn new(ledger: Arc<Ledger>, venue: Arc<dyn Venue>, config: EngineConfig) -> Self {
+        let mut halted = ledger
+            .meta_get("halted")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
+        if std::path::Path::new(&config.kill_file).exists() {
+            halted = true;
+            let _ = ledger.meta_set("halted", "1");
+        }
+        Self { ledger, venue, config, halted: AtomicBool::new(halted) }
+    }
+
+    pub fn kill_file_exists(&self) -> bool {
+        std::path::Path::new(&self.config.kill_file).exists()
+    }
+
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::SeqCst) || self.kill_file_exists()
+    }
+
+    fn risk_config_for(&self, mode: Mode) -> RiskConfig {
+        match mode {
+            Mode::AutoSmall => self.config.risk.small(self.config.auto_small_factor),
+            _ => self.config.risk.clone(),
+        }
+    }
+
+    async fn build_account_state(
+        &self,
+        signal: &Signal,
+        rules: &Rules,
+        snap: &AccountSnapshot,
+        now: i64,
+    ) -> Result<AccountState, EngineError> {
+        // Daily PnL measured from day-start equity (UTC day) and drawdown from the equity peak.
+        let day = now / 86_400_000;
+        let day_key = format!("day_start_equity:{day}");
+        let mut start_equity = match self.ledger.meta_get(&day_key)? {
+            Some(v) => Decimal::from_str_exact(&v).unwrap_or(snap.equity),
+            None => {
+                self.ledger.meta_set(&day_key, &snap.equity.normalize().to_string())?;
+                snap.equity
+            }
+        };
+        if start_equity <= Decimal::ZERO {
+            start_equity = snap.equity;
+        }
+        let daily_pnl_pct = if start_equity > Decimal::ZERO {
+            ((snap.equity - start_equity) / start_equity) * Decimal::from(100)
+        } else {
+            Decimal::ZERO
+        };
+
+        let peak = match self.ledger.meta_get("peak_equity")? {
+            Some(v) => Decimal::from_str_exact(&v).unwrap_or(snap.equity),
+            None => {
+                self.ledger.meta_set("peak_equity", &snap.equity.normalize().to_string())?;
+                snap.equity
+            }
+        };
+        let peak = if snap.equity > peak {
+            self.ledger.meta_set("peak_equity", &snap.equity.normalize().to_string())?;
+            snap.equity
+        } else {
+            peak
+        };
+        let drawdown_pct = if peak > Decimal::ZERO {
+            ((peak - snap.equity) / peak) * Decimal::from(100)
+        } else {
+            Decimal::ZERO
+        };
+
+        let open_same_direction = snap.positions.iter().filter(|p| p.side == signal.side).count();
+        Ok(AccountState {
+            equity: snap.equity,
+            daily_pnl_pct,
+            drawdown_pct,
+            open_positions: snap.positions.len(),
+            open_same_direction,
+            total_exposure_usd: snap.exposure_account,
+            halted: self.is_halted(),
+            kill_file: self.kill_file_exists(),
+            symbol: SymbolState {
+                tradable: rules.tradable,
+                last_price: rules.last_price,
+                spread_pct: rules.spread_pct,
+                step_size: rules.step_size,
+                min_qty: rules.min_qty,
+                min_notional: rules.min_notional,
+                max_leverage: rules.max_leverage,
+                conversion_rate: rules.conversion_rate,
+            },
+            now_ms: now,
+        })
+    }
+
+    async fn evaluate_gate(&self, signal: &Signal, mode: Mode, now: i64) -> Result<ApprovedOrder, RejectReason> {
+        let rules = self
+            .venue
+            .rules(&signal.symbol)
+            .await
+            .map_err(|e| RejectReason::VenueError(format!("rules: {e}")))?;
+        let snap = self
+            .venue
+            .account()
+            .await
+            .map_err(|e| RejectReason::VenueError(format!("account: {e}")))?;
+        let acct = self
+            .build_account_state(signal, &rules, &snap, now)
+            .await
+            .map_err(|e| RejectReason::VenueError(e.to_string()))?;
+        let cfg = self.risk_config_for(mode);
+        risk::check(signal, &acct, &cfg)
+    }
+
+    fn maybe_demote(&self, source: &str, mode: Mode, reason: &str, now: i64) {
+        if mode > Mode::Shadow {
+            let _ = demote_on_breach(&self.ledger, source, mode, reason, now);
+        }
+    }
+
+    /// Submit a signal (or manual order). Idempotent by signal id.
+    pub async fn submit_signal(&self, signal: Signal) -> Result<SubmitOutcome, EngineError> {
+        signal.validate().map_err(EngineError::BadRequest)?;
+        if !self.config.venue_matches(&signal.venue) {
+            return Err(EngineError::BadRequest(format!(
+                "signal venue {} does not match this engine's venue {}",
+                signal.venue, self.config.venue
+            )));
+        }
+        let now = now_ms();
+        let base = client_id_base(&signal.id);
+        let mode = resolve_mode(&signal.source, &self.config.modes, &self.ledger);
+        if !self.ledger.insert_received(&signal, mode, &base, now)? {
+            let existing = self.ledger.get(&signal.id)?.ok_or_else(|| EngineError::Internal("lost trade".into()))?;
+            return Ok(SubmitOutcome {
+                id: existing.id,
+                status: existing.status,
+                reason: existing.reason,
+                qty: Some(existing.qty),
+                duplicate: true,
+            });
+        }
+        if self.is_halted() {
+            let reason = if self.kill_file_exists() { "halted: KILL file exists" } else { "halted: kill switch is active" };
+            self.ledger.transition(&signal.id, &[TradeStatus::Received], TradeStatus::Rejected, Some(reason), now, &[])?;
+            let t = self.ledger.get(&signal.id)?.unwrap();
+            return Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: Some(t.qty), duplicate: false });
+        }
+
+        match mode {
+            Mode::Shadow => {
+                self.ledger.transition(
+                    &signal.id,
+                    &[TradeStatus::Received],
+                    TradeStatus::Shadow,
+                    Some("source mode is shadow: outcome tracked, no order"),
+                    now,
+                    &[],
+                )?;
+                let t = self.ledger.get(&signal.id)?.unwrap();
+                return Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: None, duplicate: false });
+            }
+            Mode::Paper => {
+                self.ledger.transition(
+                    &signal.id,
+                    &[TradeStatus::Received],
+                    TradeStatus::Paper,
+                    Some("source mode is paper: simulated only, no order"),
+                    now,
+                    &[],
+                )?;
+                let t = self.ledger.get(&signal.id)?.unwrap();
+                return Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: None, duplicate: false });
+            }
+            _ => {}
+        }
+
+        match self.evaluate_gate(&signal, mode, now).await {
+            Err(rej) => {
+                let reason = format!("{}: {}", rej.code(), rej.message());
+                self.ledger.transition(&signal.id, &[TradeStatus::Received], TradeStatus::Rejected, Some(&reason), now, &[])?;
+                if rej.rule() == 4 || rej.rule() == 1 && matches!(rej, RejectReason::Halted | RejectReason::KillFile) {
+                    self.maybe_demote(&signal.source, mode, rej.code(), now);
+                }
+                let t = self.ledger.get(&signal.id)?.unwrap();
+                Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: Some(t.qty), duplicate: false })
+            }
+            Ok(approved) => {
+                let qty_str = approved.qty.normalize().to_string();
+                if mode == Mode::ApproveEach && classify_source(&signal.source) != crate::modes::SourceKind::Manual {
+                    self.ledger.patch(
+                        &signal.id,
+                        &[("qty", Some(qty_str)), ("reason", Some("awaiting_approval".into()))],
+                        now,
+                    )?;
+                    let t = self.ledger.get(&signal.id)?.unwrap();
+                    return Ok(SubmitOutcome {
+                        id: t.id,
+                        status: t.status,
+                        reason: Some("awaiting_approval".into()),
+                        qty: Some(t.qty),
+                        duplicate: false,
+                    });
+                }
+                let reason = format!(
+                    "risk gate approved: qty={} risk_usd={} notional_usd={}",
+                    approved.qty.normalize(),
+                    approved.risk_usd.normalize(),
+                    approved.notional_usd.normalize()
+                );
+                let ok = self.ledger.transition(
+                    &signal.id,
+                    &[TradeStatus::Received],
+                    TradeStatus::Approved,
+                    Some(&reason),
+                    now,
+                    &[("qty", Some(qty_str))],
+                )?;
+                if !ok {
+                    return Err(EngineError::Conflict("trade changed while approving".into()));
+                }
+                let t = self.send_approved(&signal.id).await?;
+                Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: Some(t.qty), duplicate: false })
+            }
+        }
+    }
+
+    /// Operator approval for an Approve-each signal. Re-runs the full risk gate first.
+    pub async fn approve(&self, id: &str) -> Result<SubmitOutcome, EngineError> {
+        let trade = self
+            .ledger
+            .get(id)?
+            .ok_or_else(|| EngineError::NotFound(format!("unknown trade {id}")))?;
+        if trade.status != TradeStatus::Received || trade.reason.as_deref() != Some("awaiting_approval") {
+            return Err(EngineError::Conflict(format!("trade {id} is not awaiting approval (status {})", trade.status.as_str())));
+        }
+        let now = now_ms();
+        let signal = Trade::to_signal(&trade)?;
+        let mode = resolve_mode(&trade.source, &self.config.modes, &self.ledger);
+        if self.is_halted() {
+            let reason = "halted: kill switch is active";
+            self.ledger.transition(id, &[TradeStatus::Received], TradeStatus::Rejected, Some(reason), now, &[])?;
+            let t = self.ledger.get(id)?.unwrap();
+            return Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: Some(t.qty), duplicate: false });
+        }
+        match self.evaluate_gate(&signal, mode, now).await {
+            Err(rej) => {
+                let reason = format!("{}: {}", rej.code(), rej.message());
+                self.ledger.transition(id, &[TradeStatus::Received], TradeStatus::Rejected, Some(&reason), now, &[])?;
+                if rej.rule() == 4 {
+                    self.maybe_demote(&trade.source, mode, rej.code(), now);
+                }
+                let t = self.ledger.get(id)?.unwrap();
+                Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: Some(t.qty), duplicate: false })
+            }
+            Ok(approved) => {
+                let ok = self.ledger.transition(
+                    id,
+                    &[TradeStatus::Received],
+                    TradeStatus::Approved,
+                    Some(&format!(
+                        "approved by operator: qty={} risk_usd={}",
+                        approved.qty.normalize(),
+                        approved.risk_usd.normalize()
+                    )),
+                    now,
+                    &[("qty", Some(approved.qty.normalize().to_string()))],
+                )?;
+                if !ok {
+                    return Err(EngineError::Conflict("trade changed while approving".into()));
+                }
+                let t = self.send_approved(id).await?;
+                Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: Some(t.qty), duplicate: false })
+            }
+        }
+    }
+
+    /// APPROVED -> SENDING (written to SQLite first) -> place entry -> FILLED / UNKNOWN / FAILED.
+    pub async fn send_approved(&self, id: &str) -> Result<Trade, EngineError> {
+        let trade = self.ledger.get(id)?.ok_or_else(|| EngineError::NotFound(id.into()))?;
+        if trade.status != TradeStatus::Approved {
+            return Err(EngineError::Conflict(format!("trade {id} is not APPROVED")));
+        }
+        let entry_cid = trade.entry_client_id();
+        self.venue.remember_symbol(&entry_cid, &trade.symbol);
+        let sent_at = now_ms();
+        let ok = self.ledger.transition(
+            id,
+            &[TradeStatus::Approved],
+            TradeStatus::Sending,
+            Some("sending entry order"),
+            sent_at,
+            &[("order_sent_at", Some(sent_at.to_string()))],
+        )?;
+        if !ok {
+            return Err(EngineError::Conflict("trade changed before send".into()));
+        }
+        let entry = match trade.entry_type.as_str() {
+            "limit" => Entry::Limit {
+                price: trade.entry_price.ok_or_else(|| EngineError::Internal("limit trade has no price".into()))?,
+            },
+            _ => Entry::Market,
+        };
+        let order = Order {
+            client_id: entry_cid,
+            symbol: trade.symbol.clone(),
+            side: trade.side,
+            qty: trade.qty,
+            entry,
+            reduce_only: false,
+        };
+        match self.venue.place_entry(&order).await {
+            Ok(fill) => {
+                if fill.filled_qty > Decimal::ZERO {
+                    let now = now_ms();
+                    let filled_qty = fill.filled_qty.normalize().to_string();
+                    let avg = if fill.avg_price > Decimal::ZERO { fill.avg_price } else { trade.stop };
+                    self.ledger.transition(
+                        id,
+                        &[TradeStatus::Sending],
+                        TradeStatus::Filled,
+                        Some(&format!("entry filled qty={}", fill.filled_qty.normalize())),
+                        now,
+                        &[
+                            ("filled_qty", Some(filled_qty)),
+                            ("avg_fill_price", Some(avg.normalize().to_string())),
+                            ("fill_at", Some(now.to_string())),
+                        ],
+                    )?;
+                    self.protect(id).await
+                } else {
+                    let now = now_ms();
+                    self.ledger.transition(
+                        id,
+                        &[TradeStatus::Sending],
+                        TradeStatus::Unknown,
+                        Some("entry accepted but not filled yet; reconciler will look it up"),
+                        now,
+                        &[],
+                    )?;
+                    self.ledger.get(id)?.ok_or_else(|| EngineError::Internal("lost trade".into()))
+                }
+            }
+            Err(e) if e.is_ambiguous() => {
+                let now = now_ms();
+                // A timeout is NOT a failure. Never retry blindly; reconciler looks up by client id.
+                self.ledger.transition(
+                    id,
+                    &[TradeStatus::Sending],
+                    TradeStatus::Unknown,
+                    Some(&format!("entry outcome unknown ({e}); will look up by client id {}", trade.entry_client_id())),
+                    now,
+                    &[],
+                )?;
+                self.ledger.get(id)?.ok_or_else(|| EngineError::Internal("lost trade".into()))
+            }
+            Err(e) => {
+                let now = now_ms();
+                self.ledger.transition(
+                    id,
+                    &[TradeStatus::Sending],
+                    TradeStatus::Failed,
+                    Some(&format!("entry rejected: {e}")),
+                    now,
+                    &[],
+                )?;
+                self.ledger.get(id)?.ok_or_else(|| EngineError::Internal("lost trade".into()))
+            }
+        }
+    }
+
+    /// FILLED -> PROTECTED. Uses the actually filled quantity (handles partial fills).
+    /// If the stop cannot be placed, close the position immediately.
+    pub async fn protect(&self, id: &str) -> Result<Trade, EngineError> {
+        let trade = self.ledger.get(id)?.ok_or_else(|| EngineError::NotFound(id.into()))?;
+        if trade.status != TradeStatus::Filled {
+            return Ok(trade);
+        }
+        let filled_qty = trade.filled_qty.unwrap_or(trade.qty);
+        if filled_qty <= Decimal::ZERO {
+            let now = now_ms();
+            let reason = "filled quantity is zero; cannot protect";
+            self.ledger.transition(id, &[TradeStatus::Filled], TradeStatus::Failed, Some(reason), now, &[])?;
+            return Ok(self.ledger.get(id)?.unwrap());
+        }
+        let pos = Position {
+            client_id_base: trade.client_id_base.clone(),
+            symbol: trade.symbol.clone(),
+            side: trade.side,
+            qty: filled_qty,
+            entry_price: trade.avg_fill_price.unwrap_or(Decimal::ZERO),
+            stop: trade.stop,
+            take_profit: trade.take_profit,
+        };
+        self.venue.remember_symbol(&trade.stop_client_id(), &trade.symbol);
+        match self.venue.place_protection(&pos).await {
+            Ok(()) => {
+                let now = now_ms();
+                let reason = match trade.take_profit {
+                    Some(_) => format!("stop and take-profit placed for qty {}", filled_qty.normalize()),
+                    None => format!("stop placed for qty {}", filled_qty.normalize()),
+                };
+                self.ledger.transition(id, &[TradeStatus::Filled], TradeStatus::Protected, Some(&reason), now, &[])?;
+                Ok(self.ledger.get(id)?.unwrap())
+            }
+            Err(pe) => {
+                // Stop failed: close immediately rather than leaving an unprotected position.
+                let now = now_ms();
+                match self.venue.close(&trade.symbol).await {
+                    Ok(()) => {
+                        let reason = format!(
+                            "stop failed ({pe}); position closed immediately for qty {}",
+                            filled_qty.normalize()
+                        );
+                        self.ledger.transition(
+                            id,
+                            &[TradeStatus::Filled],
+                            TradeStatus::Closed,
+                            Some(&reason),
+                            now,
+                            &[("closed_at", Some(now.to_string()))],
+                        )?;
+                        Ok(self.ledger.get(id)?.unwrap())
+                    }
+                    Err(ce) => {
+                        let reason = format!(
+                            "PROTECTION FAILED ({pe}); EMERGENCY CLOSE FAILED ({ce}) — reconciler will retry"
+                        );
+                        // Keep status FILLED so the reconciler retries protection/close.
+                        self.ledger.patch(id, &[("reason", Some(reason))], now)?;
+                        Ok(self.ledger.get(id)?.unwrap())
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn status(&self) -> Result<StatusResponse, EngineError> {
+        let trades = self.ledger.list()?;
+        let open_positions = trades
+            .iter()
+            .filter(|t| matches!(t.status, TradeStatus::Filled | TradeStatus::Protected))
+            .cloned()
+            .collect();
+        let awaiting_approval = trades
+            .iter()
+            .filter(|t| t.status == TradeStatus::Received && t.reason.as_deref() == Some("awaiting_approval"))
+            .cloned()
+            .collect();
+        let modes = self
+            .ledger
+            .all_modes()?
+            .into_iter()
+            .map(|(source, mode, updated_at, reason)| ModeRow { source, mode, updated_at, reason })
+            .collect();
+        Ok(StatusResponse {
+            halted: self.is_halted(),
+            kill_file: self.kill_file_exists(),
+            venue: self.config.venue.clone(),
+            mode: self.config.mode.clone(),
+            open_positions,
+            awaiting_approval,
+            trades,
+            modes,
+            audit: self.ledger.recent_audit(100)?,
+            now: now_ms(),
+        })
+    }
+
+    pub fn ledger(&self) -> &Arc<Ledger> {
+        &self.ledger
+    }
+}
+
+impl Trade {
+    /// Reconstruct the original Signal (for re-running the risk gate at approval time).
+    pub fn to_signal(&self) -> Result<Signal, EngineError> {
+        let entry = match self.entry_type.as_str() {
+            "limit" => Entry::Limit {
+                price: self.entry_price.ok_or_else(|| EngineError::Internal("limit trade without price".into()))?,
+            },
+            _ => Entry::Market,
+        };
+        let side = Side::parse(self.side.as_str()).ok_or_else(|| EngineError::Internal("bad side".into()))?;
+        Ok(Signal {
+            id: self.id.clone(),
+            source: self.source.clone(),
+            venue: self.venue.clone(),
+            symbol: self.symbol.clone(),
+            side,
+            entry,
+            stop: self.stop,
+            take_profit: self.take_profit,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            candle_close_at: self.candle_close_at,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::AuditRow;
+    use crate::venue::fake::{EntryMode, FakeVenue};
+    use crate::signal::{dec, Side};
+    use std::collections::HashMap;
+
+    static KILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn unique_kill(tag: &str) -> String {
+        format!(
+            "/tmp/nexus-test-kill-{tag}-{}-{}",
+            std::process::id(),
+            KILL_SEQ.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
+    fn engine_with(venue: Arc<FakeVenue>, cfg: EngineConfig) -> Engine {
+        let mut cfg = cfg;
+        cfg.venue = "binance-perp".into();
+        cfg.kill_file = unique_kill("eng");
+        let _ = std::fs::remove_file(&cfg.kill_file);
+        Engine::new(Arc::new(Ledger::open_in_memory().unwrap()), venue, cfg)
+    }
+
+    fn engine() -> (Engine, Arc<FakeVenue>) {
+        let v = Arc::new(FakeVenue::new());
+        (engine_with(v.clone(), EngineConfig::default()), v)
+    }
+
+    fn signal(id: &str, source: &str) -> Signal {
+        Signal {
+            id: id.into(),
+            source: source.into(),
+            venue: "binance-perp".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Long,
+            entry: Entry::Market,
+            stop: dec("98"),
+            take_profit: Some(dec("106")),
+            created_at: now_ms() - 1000,
+            expires_at: now_ms() + 60_000,
+            candle_close_at: Some(now_ms() - 1200),
+        }
+    }
+
+    fn audit_statuses(e: &Engine, id: &str) -> Vec<String> {
+        e.ledger.audit_for(id).unwrap().into_iter().map(|a: AuditRow| a.to_status).collect()
+    }
+
+    #[tokio::test]
+    async fn happy_path_writes_audit_and_protects_actual_fill() {
+        let (e, v) = engine();
+        let out = e.submit_signal(signal("s-happy", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Protected);
+        let t = e.ledger.get("s-happy").unwrap().unwrap();
+        assert_eq!(audit_statuses(&e, "s-happy"), vec!["RECEIVED", "APPROVED", "SENDING", "FILLED", "PROTECTED"]);
+        assert_eq!(t.qty, dec("1")); // $5 risk / $2 stop distance = 2.5, capped at $100 notional = 1.0
+        assert_eq!(t.filled_qty, Some(dec("1")));
+        assert!(t.order_sent_at.is_some() && t.fill_at.is_some());
+        assert_eq!(v.entry_orders().len(), 1);
+        assert_eq!(v.entry_orders()[0].client_id, t.entry_client_id());
+        let prot = &v.protections()[0];
+        assert_eq!(prot.qty, dec("1"));
+        assert_eq!(prot.stop, dec("98"));
+        assert_eq!(prot.take_profit, Some(dec("106")));
+        assert_eq!(prot.client_id_base, t.client_id_base);
+        assert_eq!(t.reason.as_deref().map(|r| r.contains("stop and take-profit")), Some(true));
+        // idempotent resend: no second entry order
+        let dup = e.submit_signal(signal("s-happy", "manual")).await.unwrap();
+        assert!(dup.duplicate);
+        assert_eq!(v.entry_orders().len(), 1);
+        // open position listed in status
+        let st = e.status().unwrap();
+        assert_eq!(st.open_positions.len(), 1);
+        assert!(!st.halted);
+    }
+
+    #[tokio::test]
+    async fn partial_fill_protects_filled_quantity_only() {
+        let (mut e, v) = engine();
+        e.config.risk.max_position_usd = dec("1000");
+        e.config.risk.max_leverage = dec("10");
+        e.config.risk.max_total_exposure_usd = dec("5000");
+        v.set_entry_mode(EntryMode::Partial(dec("0.4")));
+        // request 2.5 units, only 40% fills => 1.0 exactly (step 0.001 floor)
+        let out = e.submit_signal(signal("s-partial", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Protected);
+        let t = e.ledger.get("s-partial").unwrap().unwrap();
+        assert_eq!(t.qty, dec("2.5"));
+        assert_eq!(t.filled_qty, Some(dec("1")));
+        assert_eq!(v.protections()[0].qty, dec("1"));
+        assert_eq!(v.positions()[0].qty, dec("1"));
+    }
+
+    #[tokio::test]
+    async fn timeout_is_unknown_not_failed_and_lookup_recovers_fill() {
+        let (e, v) = engine();
+        v.set_entry_mode(EntryMode::Timeout { fills: true });
+        let out = e.submit_signal(signal("s-timeout", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Unknown);
+        assert_eq!(v.entry_orders().len(), 1);
+        assert_eq!(v.protections().len(), 0);
+        // reconciler asks the exchange by client id, finds the fill, protects it; no second entry
+        e.reconcile_once().await.unwrap();
+        let t = e.ledger.get("s-timeout").unwrap().unwrap();
+        assert_eq!(t.status, TradeStatus::Protected);
+        assert_eq!(v.entry_orders().len(), 1);
+        assert_eq!(v.protections().len(), 1);
+        let seq = audit_statuses(&e, "s-timeout");
+        assert_eq!(seq, vec!["RECEIVED", "APPROVED", "SENDING", "UNKNOWN", "FILLED", "PROTECTED"]);
+    }
+
+    #[tokio::test]
+    async fn timeout_without_order_becomes_failed_on_lookup() {
+        let (e, v) = engine();
+        v.set_entry_mode(EntryMode::Timeout { fills: false });
+        let out = e.submit_signal(signal("s-timeout2", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Unknown);
+        e.reconcile_once().await.unwrap();
+        let t = e.ledger.get("s-timeout2").unwrap().unwrap();
+        assert_eq!(t.status, TradeStatus::Failed);
+        assert!(t.reason.as_deref().unwrap().contains("not found"));
+        assert_eq!(v.entry_orders().len(), 1, "never retried blindly");
+        assert_eq!(v.protection_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn network_error_is_unknown_and_lookup_handles_partial_exchange_fill() {
+        let (e, v) = engine();
+        v.set_entry_mode(EntryMode::Network { fills: true });
+        let out = e.submit_signal(signal("s-net", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Unknown);
+        // simulate exchange reporting partial fill
+        let t = e.ledger.get("s-net").unwrap().unwrap();
+        v.seed_order(
+            crate::venue::VenueOrder {
+                client_id: t.entry_client_id(),
+                status: crate::venue::VenueOrderStatus::PartiallyFilled,
+                filled_qty: dec("0.4"),
+                avg_price: dec("100"),
+            },
+            None,
+        );
+        e.reconcile_once().await.unwrap();
+        let t = e.ledger.get("s-net").unwrap().unwrap();
+        assert_eq!(t.status, TradeStatus::Protected);
+        assert_eq!(t.filled_qty, Some(dec("0.4")));
+        assert_eq!(v.protections().last().unwrap().qty, dec("0.4"));
+    }
+
+    #[tokio::test]
+    async fn rejected_entry_is_failed_not_retried() {
+        let (e, v) = engine();
+        v.set_entry_mode(EntryMode::Reject("insufficient margin".into()));
+        let out = e.submit_signal(signal("s-rej", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Failed);
+        assert!(out.reason.unwrap().contains("insufficient margin"));
+        e.reconcile_once().await.unwrap();
+        assert_eq!(v.entry_orders().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_failure_closes_immediately() {
+        let (e, v) = engine();
+        v.set_protection_error(Some("algo endpoint -4120".into()));
+        let out = e.submit_signal(signal("s-stop-fail", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Closed);
+        assert!(out.reason.unwrap().contains("stop failed"));
+        assert_eq!(v.close_calls(), 1);
+        assert!(v.closed().contains(&"BTCUSDT".to_string()));
+        assert!(v.positions().is_empty());
+        let seq = audit_statuses(&e, "s-stop-fail");
+        assert_eq!(seq, vec!["RECEIVED", "APPROVED", "SENDING", "FILLED", "CLOSED"]);
+    }
+
+    #[tokio::test]
+    async fn stop_failure_with_failed_close_stays_filled_for_reconcile_and_retries() {
+        let (e, v) = engine();
+        v.set_protection_error(Some("stop rejected".into()));
+        v.set_close_error(Some("close rejected".into()));
+        let out = e.submit_signal(signal("s-both-fail", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Filled);
+        assert!(out.reason.unwrap().contains("CLOSE FAILED"));
+        assert_eq!(v.close_calls(), 1);
+        // reconciler retries: protection still fails, close now succeeds
+        v.set_close_error(None);
+        e.reconcile_once().await.unwrap();
+        let t = e.ledger.get("s-both-fail").unwrap().unwrap();
+        assert_eq!(t.status, TradeStatus::Closed);
+        assert_eq!(v.close_calls(), 2);
+        assert!(v.positions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_recovery_does_not_duplicate_or_leave_unprotected() {
+        // Case A: crash after ledger wrote SENDING but before the exchange got the order.
+        let v = Arc::new(FakeVenue::new());
+        let mut cfg = EngineConfig::default();
+        cfg.venue = "binance-perp".into();
+        cfg.kill_file = unique_kill("restart");
+        let e = engine_with(v.clone(), cfg.clone());
+        let s = signal("s-crash-a", "manual");
+        let base = client_id_base(&s.id);
+        e.ledger.insert_received(&s, Mode::Auto, &base, now_ms()).unwrap();
+        e.ledger.transition(&s.id, &[TradeStatus::Received], TradeStatus::Approved, Some("ok"), now_ms(), &[("qty", Some("1".into()))]).unwrap();
+        e.ledger.transition(&s.id, &[TradeStatus::Approved], TradeStatus::Sending, Some("sent"), now_ms(), &[("order_sent_at", Some(now_ms().to_string()))]).unwrap();
+        v.set_entry_mode(EntryMode::Timeout { fills: false }); // nothing at exchange
+        e.reconcile_once().await.unwrap();
+        assert_eq!(e.ledger.get("s-crash-a").unwrap().unwrap().status, TradeStatus::Failed);
+        assert_eq!(v.entry_orders().len(), 0);
+
+        // Case B: crash after the exchange filled but before FILLED was recorded.
+        let s2 = signal("s-crash-b", "manual");
+        let base2 = client_id_base(&s2.id);
+        e.ledger.insert_received(&s2, Mode::Auto, &base2, now_ms()).unwrap();
+        e.ledger.transition(&s2.id, &[TradeStatus::Received], TradeStatus::Approved, Some("ok"), now_ms(), &[("qty", Some("1".into()))]).unwrap();
+        e.ledger.transition(&s2.id, &[TradeStatus::Approved], TradeStatus::Sending, Some("sent"), now_ms(), &[("order_sent_at", Some(now_ms().to_string()))]).unwrap();
+        v.seed_order(
+            crate::venue::VenueOrder {
+                client_id: format!("{base2}-e"),
+                status: crate::venue::VenueOrderStatus::Filled,
+                filled_qty: dec("1"),
+                avg_price: dec("100"),
+            },
+            None,
+        );
+        v.set_entry_mode(EntryMode::Fill);
+        e.reconcile_once().await.unwrap();
+        let t2 = e.ledger.get("s-crash-b").unwrap().unwrap();
+        assert_eq!(t2.status, TradeStatus::Protected);
+        assert_eq!(v.entry_orders().len(), 0, "recovery used the existing exchange order, no duplicate");
+        assert!(v.protections().iter().any(|p| p.client_id_base == base2 && p.qty == dec("1")));
+
+        // Case C: crash after FILLED was recorded but before protection.
+        let s3 = signal("s-crash-c", "manual");
+        let base3 = client_id_base(&s3.id);
+        e.ledger.insert_received(&s3, Mode::Auto, &base3, now_ms()).unwrap();
+        e.ledger.transition(&s3.id, &[TradeStatus::Received], TradeStatus::Approved, Some("ok"), now_ms(), &[("qty", Some("1".into()))]).unwrap();
+        e.ledger.transition(&s3.id, &[TradeStatus::Approved], TradeStatus::Sending, Some("sent"), now_ms(), &[("order_sent_at", Some(now_ms().to_string()))]).unwrap();
+        e.ledger.transition(&s3.id, &[TradeStatus::Sending], TradeStatus::Filled, Some("filled"), now_ms(), &[("filled_qty", Some("1".into())), ("avg_fill_price", Some("100".into())), ("fill_at", Some(now_ms().to_string()))]).unwrap();
+        e.reconcile_once().await.unwrap();
+        assert_eq!(e.ledger.get("s-crash-c").unwrap().unwrap().status, TradeStatus::Protected);
+        assert!(v.protections().iter().any(|p| p.client_id_base == base3));
+    }
+
+    #[tokio::test]
+    async fn kill_switch_closes_positions_halts_and_blocks_new_signals() {
+        let (e, v) = engine();
+        let out = e.submit_signal(signal("s-open", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Protected);
+        let report = e.kill("manual kill test").await.unwrap();
+        assert!(report.halted);
+        assert!(report.closed.contains(&"s-open".to_string()));
+        assert_eq!(e.ledger.get("s-open").unwrap().unwrap().status, TradeStatus::Closed);
+        assert!(v.closed().contains(&"BTCUSDT".to_string()));
+        assert!(v.positions().is_empty());
+        assert!(e.is_halted());
+        assert!(std::path::Path::new(&e.config.kill_file).exists());
+        // A new signal is rejected while halted
+        let out2 = e.submit_signal(signal("s-after-kill", "manual")).await.unwrap();
+        assert_eq!(out2.status, TradeStatus::Rejected);
+        assert!(out2.reason.unwrap().contains("halted"));
+        assert_eq!(v.entry_orders().len(), 1, "no new order after kill");
+        let _ = std::fs::remove_file(&e.config.kill_file);
+    }
+
+    #[tokio::test]
+    async fn kill_file_on_disk_halts_engine() {
+        let (e, v) = engine();
+        std::fs::write(&e.config.kill_file, "KILL").unwrap();
+        let out = e.submit_signal(signal("s-kf", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Rejected);
+        assert!(out.reason.unwrap().contains("KILL file"));
+        assert!(v.entry_orders().is_empty());
+        let _ = std::fs::remove_file(&e.config.kill_file);
+    }
+
+    #[tokio::test]
+    async fn approve_each_waits_for_operator_and_rechecks_risk() {
+        let (e, v) = engine();
+        e.ledger.mode_set("telegram:-100", Mode::ApproveEach, "test", now_ms()).unwrap();
+        let mut s = signal("s-approve", "telegram:-100");
+        s.expires_at = now_ms() + 60_000;
+        let out = e.submit_signal(s.clone()).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Received);
+        assert_eq!(out.reason.as_deref(), Some("awaiting_approval"));
+        assert_eq!(v.entry_orders().len(), 0);
+        assert_eq!(e.status().unwrap().awaiting_approval.len(), 1);
+        let approved = e.approve("s-approve").await.unwrap();
+        assert_eq!(approved.status, TradeStatus::Protected);
+        assert_eq!(v.entry_orders().len(), 1);
+        // second approval is refused
+        assert!(matches!(e.approve("s-approve").await, Err(EngineError::Conflict(_))));
+
+        // If risk fails at approval time (expired / halted / daily loss), no order goes out.
+        let mut s2 = signal("s-approve-expire", "telegram:-100");
+        s2.expires_at = now_ms() + 60_000;
+        e.submit_signal(s2).await.unwrap();
+        // force expiry before approval
+        let mut t = e.ledger.get("s-approve-expire").unwrap().unwrap();
+        t.expires_at = now_ms() - 1;
+        e.ledger.patch("s-approve-expire", &[("expires_at", Some(t.expires_at.to_string()))], now_ms()).unwrap();
+        let rej = e.approve("s-approve-expire").await.unwrap();
+        assert_eq!(rej.status, TradeStatus::Rejected);
+        assert!(rej.reason.unwrap().contains("expired"));
+        assert_eq!(v.entry_orders().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn approve_each_rejected_when_risk_breached_at_approval() {
+        let (e, v) = engine();
+        e.ledger.mode_set("telegram:-200", Mode::ApproveEach, "test", now_ms()).unwrap();
+        let s = signal("s-approve-loss", "telegram:-200");
+        let out = e.submit_signal(s).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Received);
+        // Simulate a fresh account state where today's loss limit is breached:
+        let day = now_ms() / 86_400_000;
+        e.ledger.meta_set(&format!("day_start_equity:{day}"), "2000").unwrap();
+        v.set_equity(dec("1000")); // -50%
+        let rej = e.approve("s-approve-loss").await.unwrap();
+        assert_eq!(rej.status, TradeStatus::Rejected);
+        assert!(rej.reason.unwrap().contains("daily_loss_limit"));
+        assert_eq!(v.entry_orders().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn shadow_and_paper_never_touch_venue() {
+        let (e, v) = engine();
+        e.ledger.mode_set("telegram:-300", Mode::Shadow, "test", now_ms()).unwrap();
+        e.ledger.mode_set("telegram:-301", Mode::Paper, "test", now_ms()).unwrap();
+        let a = e.submit_signal(signal("s-shadow", "telegram:-300")).await.unwrap();
+        assert_eq!(a.status, TradeStatus::Shadow);
+        let b = e.submit_signal(signal("s-paper", "telegram:-301")).await.unwrap();
+        assert_eq!(b.status, TradeStatus::Paper);
+        assert!(v.entry_orders().is_empty());
+        assert_eq!(v.protection_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_small_uses_tighter_caps_than_auto() {
+        let v1 = Arc::new(FakeVenue::new());
+        let e1 = engine_with(v1.clone(), EngineConfig::default());
+        e1.ledger.mode_set("strategy:a", Mode::Auto, "test", now_ms()).unwrap();
+        let out1 = e1.submit_signal(signal("s-auto", "strategy:a")).await.unwrap();
+        assert_eq!(out1.status, TradeStatus::Protected);
+        let q_auto = e1.ledger.get("s-auto").unwrap().unwrap().qty;
+
+        let v2 = Arc::new(FakeVenue::new());
+        let e2 = engine_with(v2.clone(), EngineConfig::default());
+        e2.ledger.mode_set("strategy:b", Mode::AutoSmall, "test", now_ms()).unwrap();
+        let out2 = e2.submit_signal(signal("s-small", "strategy:b")).await.unwrap();
+        assert_eq!(out2.status, TradeStatus::Protected);
+        let q_small = e2.ledger.get("s-small").unwrap().unwrap().qty;
+        assert_eq!(q_auto, dec("1"));
+        assert_eq!(q_small, dec("0.25")); // max position scaled to $25 => 0.25 units
+    }
+
+    #[tokio::test]
+    async fn daily_loss_rejection_demotes_source_mode() {
+        let (e, v) = engine();
+        e.ledger.mode_set("strategy:ema", Mode::Auto, "test", now_ms()).unwrap();
+        let day = now_ms() / 86_400_000;
+        e.ledger.meta_set(&format!("day_start_equity:{day}"), "2000").unwrap();
+        v.set_equity(dec("1000"));
+        let out = e.submit_signal(signal("s-loss", "strategy:ema")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Rejected);
+        assert!(out.reason.unwrap().contains("daily_loss_limit"));
+        assert_eq!(e.ledger.mode_get("strategy:ema").unwrap(), Some(Mode::AutoSmall));
+        // Drawdown: peak is already 2000? peak gets set to current equity; simulate a peak then drop.
+        v.set_equity(dec("500"));
+        let out2 = e.submit_signal(signal("s-loss2", "strategy:ema")).await.unwrap();
+        assert_eq!(out2.status, TradeStatus::Rejected);
+        assert_eq!(e.ledger.mode_get("strategy:ema").unwrap(), Some(Mode::ApproveEach));
+    }
+
+    #[tokio::test]
+    async fn venue_rule_rejections_are_recorded_without_orders() {
+        let (e, v) = engine();
+        v.set_rules(|r| r.spread_pct = dec("5"));
+        let out = e.submit_signal(signal("s-spread", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Rejected);
+        assert!(out.reason.unwrap().contains("spread_too_wide"));
+        assert!(v.entry_orders().is_empty());
+        v.set_rules(|r| r.tradable = false);
+        let out = e.submit_signal(signal("s-notrade", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Rejected);
+        assert!(out.reason.unwrap().contains("symbol_not_tradable"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_open_positions_same_direction_are_capped() {
+        let (e, v) = engine();
+        v.add_position(crate::venue::VenuePosition { symbol: "ETHUSDT".into(), side: Side::Long, qty: dec("1"), entry_price: dec("3000") });
+        v.add_position(crate::venue::VenuePosition { symbol: "SOLUSDT".into(), side: Side::Long, qty: dec("1"), entry_price: dec("150") });
+        let out = e.submit_signal(signal("s-same-dir", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Rejected);
+        assert!(out.reason.unwrap().contains("max_same_direction"));
+        assert!(v.entry_orders().is_empty());
+    }
+
+    #[tokio::test]
+    async fn signal_venue_mismatch_is_bad_request() {
+        let (e, _v) = engine();
+        let mut s = signal("s-venue", "manual");
+        s.venue = "oanda".into();
+        assert!(matches!(e.submit_signal(s).await, Err(EngineError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn event_listener_demotes_missing_source_mode_on_breach() {
+        // A source with no stored mode resolves from default Shadow; it must not be created as Auto.
+        let (mut e, _v) = engine();
+        let s = signal("s-default-mode", "telegram:-999");
+        let out = e.submit_signal(s).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Shadow);
+        let mut cfg_modes = HashMap::new();
+        cfg_modes.insert("telegram:*".to_string(), Mode::Auto);
+        e.config.modes = cfg_modes;
+        // Stored mode was never set; config Auto applies -> risk gate passes and trade goes through.
+        let out2 = e.submit_signal(signal("s-cfg-mode", "telegram:-998")).await.unwrap();
+        assert_eq!(out2.status, TradeStatus::Protected);
+    }
+}

@@ -1,0 +1,683 @@
+//! Binance USDⓈ-M futures adapter.
+//! Conditional orders (STOP_MARKET / TAKE_PROFIT_MARKET) go to the new Algo Order endpoints
+//! (`POST /fapi/v1/algoOrder` with `algoType=CONDITIONAL` and `triggerPrice`), NOT the old
+//! `/fapi/v1/order` path that rejects them with -4120. Entries stay on `/fapi/v1/order`.
+//! Client order ids are deterministic, so unknown entries are looked up by client id.
+
+use super::{
+    AccountSnapshot, Fill, Order, Position, Rules, Venue, VenueError, VenueOrder, VenueOrderStatus, VenuePosition,
+};
+use crate::executor::now_ms;
+use crate::risk::round_to_step;
+use crate::signal::{dec_str::parse_decimal, Entry, Side};
+use async_trait::async_trait;
+use hmac::{Hmac, Mac};
+use rust_decimal::Decimal;
+use serde_json::Value;
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub const MAINNET: &str = "https://fapi.binance.com";
+pub const TESTNET: &str = "https://testnet.binancefuture.com";
+
+pub fn sign_query(secret: &str, query: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac accepts any key size");
+    mac.update(query.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn fmt_dec(d: Decimal) -> String {
+    d.normalize().to_string()
+}
+
+#[derive(Clone, Debug)]
+pub struct SymbolInfo {
+    pub symbol: String,
+    pub tradable: bool,
+    pub step_size: Decimal,
+    pub min_qty: Decimal,
+    pub min_notional: Decimal,
+    pub tick_size: Decimal,
+}
+
+/// Parse one symbol from `/fapi/v1/exchangeInfo`.
+pub fn parse_exchange_symbol(v: &Value) -> Option<SymbolInfo> {
+    let symbol = v.get("symbol")?.as_str()?.to_string();
+    let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
+    let contract = v.get("contractType").and_then(|x| x.as_str()).unwrap_or("PERPETUAL");
+    let filters = v.get("filters").and_then(|f| f.as_array())?;
+    let mut step = Decimal::ZERO;
+    let mut min_qty = Decimal::ZERO;
+    let mut tick = Decimal::ZERO;
+    let mut min_notional = Decimal::from(5);
+    for f in filters {
+        let ty = f.get("filterType").and_then(|x| x.as_str()).unwrap_or("");
+        match ty {
+            "LOT_SIZE" | "MARKET_LOT_SIZE" => {
+                if let Some(s) = f.get("stepSize").and_then(|x| x.as_str()).and_then(|s| Decimal::from_str(s).ok()) {
+                    if s > Decimal::ZERO {
+                        step = s;
+                    }
+                }
+                if let Some(m) = f.get("minQty").and_then(|x| x.as_str()).and_then(|s| Decimal::from_str(s).ok()) {
+                    min_qty = min_qty.max(m);
+                }
+            }
+            "PRICE_FILTER" => {
+                if let Some(t) = f.get("tickSize").and_then(|x| x.as_str()).and_then(|s| Decimal::from_str(s).ok()) {
+                    if t > Decimal::ZERO {
+                        tick = t;
+                    }
+                }
+            }
+            "MIN_NOTIONAL" => {
+                if let Some(n) = f
+                    .get("notional")
+                    .or_else(|| f.get("minNotional"))
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| Decimal::from_str(s).ok())
+                {
+                    if n > Decimal::ZERO {
+                        min_notional = n;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if step <= Decimal::ZERO {
+        step = Decimal::new(1, 3);
+    }
+    if ticks_zero(tick) {
+        tick = Decimal::new(1, 2);
+    }
+    Some(SymbolInfo {
+        symbol,
+        tradable: status == "TRADING" && contract == "PERPETUAL",
+        step_size: step,
+        min_qty,
+        min_notional,
+        tick_size: tick,
+    })
+}
+
+fn ticks_zero(v: Decimal) -> bool {
+    v <= Decimal::ZERO
+}
+
+/// Params for a regular entry order (`POST /fapi/v1/order`).
+pub fn entry_order_params(order: &Order, tick: Decimal) -> Result<Vec<(String, String)>, String> {
+    let side = match order.side {
+        Side::Long => "BUY",
+        Side::Short => "SELL",
+    };
+    let mut p: Vec<(String, String)> = vec![
+        ("symbol".into(), order.symbol.clone()),
+        ("side".into(), side.into()),
+        ("quantity".into(), fmt_dec(order.qty)),
+        ("newClientOrderId".into(), order.client_id.clone()),
+        ("newOrderRespType".into(), "RESULT".into()),
+    ];
+    match &order.entry {
+        Entry::Market => p.push(("type".into(), "MARKET".into())),
+        Entry::Limit { price } => {
+            let px = round_to_step(*price, tick);
+            p.push(("type".into(), "LIMIT".into()));
+            p.push(("timeInForce".into(), "GTC".into()));
+            p.push(("price".into(), fmt_dec(px)));
+        }
+    }
+    if order.reduce_only {
+        p.push(("reduceOnly".into(), "true".into()));
+    }
+    Ok(p)
+}
+
+/// Params for a conditional protection order on the NEW Algo Order endpoint.
+/// Note `triggerPrice` (not `stopPrice`) and `clientAlgoId` (not `newClientOrderId`).
+pub fn algo_order_params(
+    symbol: &str,
+    exit_side: &str,
+    kind: &str,
+    qty: Decimal,
+    trigger: Decimal,
+    client_algo_id: &str,
+) -> Vec<(String, String)> {
+    let cid: String = client_algo_id.chars().take(36).collect();
+    vec![
+        ("algoType".into(), "CONDITIONAL".into()),
+        ("symbol".into(), symbol.to_string()),
+        ("side".into(), exit_side.to_uppercase()),
+        ("type".into(), kind.to_string()),
+        ("triggerPrice".into(), fmt_dec(trigger)),
+        ("quantity".into(), fmt_dec(qty)),
+        ("positionSide".into(), "BOTH".into()),
+        ("workingType".into(), "MARK_PRICE".into()),
+        ("reduceOnly".into(), "true".into()),
+        ("clientAlgoId".into(), cid),
+    ]
+}
+
+fn map_status(s: &str) -> VenueOrderStatus {
+    match s.to_ascii_uppercase().as_str() {
+        "PARTIALLY_FILLED" => VenueOrderStatus::PartiallyFilled,
+        "NEW" | "PENDING_NEW" => VenueOrderStatus::New,
+        "FILLED" => VenueOrderStatus::Filled,
+        "CANCELED" | "CANCELLED" | "EXPIRED_IN_MATCH" => VenueOrderStatus::Canceled,
+        "EXPIRED" => VenueOrderStatus::Expired,
+        "REJECTED" => VenueOrderStatus::Rejected,
+        _ => VenueOrderStatus::New,
+    }
+}
+
+/// Parse an order from `/fapi/v1/order` response into the venue-neutral shape.
+pub fn parse_order_json(v: &Value, client_id: &str) -> Option<VenueOrder> {
+    if !v.is_object() || v.get("orderId").is_none() && v.get("clientOrderId").is_none() {
+        return None;
+    }
+    let status_s = v.get("status").and_then(|x| x.as_str()).unwrap_or("NEW");
+    let executed = v
+        .get("executedQty")
+        .and_then(|x| x.as_str())
+        .and_then(|s| parse_decimal(s).ok())
+        .unwrap_or(Decimal::ZERO);
+    let avg = v
+        .get("avgPrice")
+        .and_then(|x| x.as_str())
+        .and_then(|s| parse_decimal(s).ok())
+        .unwrap_or(Decimal::ZERO);
+    let avg = if avg > Decimal::ZERO {
+        avg
+    } else if executed > Decimal::ZERO {
+        v.get("cumQuote")
+            .and_then(|x| x.as_str())
+            .and_then(|s| parse_decimal(s).ok())
+            .map(|q| q / executed)
+            .unwrap_or(Decimal::ZERO)
+    } else {
+        Decimal::ZERO
+    };
+    Some(VenueOrder {
+        client_id: client_id.to_string(),
+        status: map_status(status_s),
+        filled_qty: executed,
+        avg_price: avg,
+    })
+}
+
+/// Parse a conditional order from `/fapi/v1/algoOrder` into the venue-neutral shape.
+pub fn parse_algo_order_json(v: &Value, client_id: &str) -> Option<VenueOrder> {
+    let status_s = v.get("algoStatus").and_then(|x| x.as_str())?;
+    let executed = v
+        .get("executedQty")
+        .and_then(|x| x.as_str())
+        .and_then(|s| parse_decimal(s).ok())
+        .unwrap_or(Decimal::ZERO);
+    let avg = v
+        .get("avgPrice")
+        .and_then(|x| x.as_str())
+        .and_then(|s| parse_decimal(s).ok())
+        .unwrap_or(Decimal::ZERO);
+    let status = match status_s.to_ascii_uppercase().as_str() {
+        "NEW" | "TRIGGERING" => VenueOrderStatus::New,
+        "CANCELED" | "CANCELLED" => VenueOrderStatus::Canceled,
+        "EXPIRED" => VenueOrderStatus::Expired,
+        "REJECTED" => VenueOrderStatus::Rejected,
+        "FINISHED" | "TRIGGERED" => {
+            if executed > Decimal::ZERO {
+                VenueOrderStatus::Filled
+            } else {
+                VenueOrderStatus::New
+            }
+        }
+        _ => VenueOrderStatus::New,
+    };
+    Some(VenueOrder { client_id: client_id.to_string(), status, filled_qty: executed, avg_price: avg })
+}
+
+pub struct BinanceVenue {
+    api_key: String,
+    api_secret: String,
+    base_url: String,
+    client: reqwest::Client,
+    leverage: u32,
+    symbol_info: Mutex<HashMap<String, SymbolInfo>>,
+    symbols_by_client: Mutex<HashMap<String, String>>,
+}
+
+impl BinanceVenue {
+    pub fn new(testnet: bool, api_key: String, api_secret: String, leverage: u32) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            api_key,
+            api_secret,
+            base_url: if testnet { TESTNET.into() } else { MAINNET.into() },
+            client,
+            leverage: leverage.max(1),
+            symbol_info: Mutex::new(HashMap::new()),
+            symbols_by_client: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn from_env(testnet: bool, leverage: u32) -> Self {
+        Self::new(
+            testnet,
+            std::env::var("NEXUS_BINANCE_KEY").unwrap_or_default(),
+            std::env::var("NEXUS_BINANCE_SECRET").unwrap_or_default(),
+            leverage,
+        )
+    }
+
+    pub fn is_testnet(&self) -> bool {
+        self.base_url == TESTNET
+    }
+
+    async fn request(&self, method: &str, path: &str, mut params: Vec<(String, String)>, signed: bool) -> Result<Value, VenueError> {
+        if signed && (self.api_key.is_empty() || self.api_secret.is_empty()) {
+            return Err(VenueError::Rejected(
+                "NEXUS_BINANCE_KEY / NEXUS_BINANCE_SECRET are not set in the environment".into(),
+            ));
+        }
+        if signed {
+            params.push(("recvWindow".into(), "5000".into()));
+            params.push(("timestamp".into(), now_ms().to_string()));
+        }
+        let mut qs = serde_urlencoded::to_string(&params).map_err(|e| VenueError::Other(e.to_string()))?;
+        if signed {
+            let sig = sign_query(&self.api_secret, &qs);
+            qs.push_str("&signature=");
+            qs.push_str(&sig);
+        }
+        let url = if qs.is_empty() {
+            format!("{}{}", self.base_url, path)
+        } else {
+            format!("{}{}?{}", self.base_url, path, qs)
+        };
+        let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| VenueError::Other(e.to_string()))?;
+        let mut req = self.client.request(m, &url);
+        if signed {
+            req = req.header("X-MBX-APIKEY", &self.api_key);
+        }
+        let resp = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                VenueError::Timeout(format!("{path}: {e}"))
+            } else if e.is_connect() || e.is_request() || e.is_body() {
+                VenueError::Network(format!("{path}: {e}"))
+            } else {
+                VenueError::Other(format!("{path}: {e}"))
+            }
+        })?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let code = json.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+            let msg = json.get("msg").and_then(|m| m.as_str()).unwrap_or(&text.chars().take(200).collect::<String>()).to_string();
+            let detail = format!("HTTP {} ({}) {}", status.as_u16(), code, msg);
+            if status.is_server_error() {
+                // Server-side failures after sending an order are ambiguous.
+                return Err(VenueError::Network(detail));
+            }
+            return Err(VenueError::Rejected(detail));
+        }
+        Ok(json)
+    }
+
+    async fn load_exchange_info(&self) -> Result<(), VenueError> {
+        if !self.symbol_info.lock().unwrap().is_empty() {
+            return Ok(());
+        }
+        let json = self.request("GET", "/fapi/v1/exchangeInfo", vec![], false).await?;
+        let mut map = HashMap::new();
+        if let Some(arr) = json.get("symbols").and_then(|s| s.as_array()) {
+            for s in arr {
+                if let Some(info) = parse_exchange_symbol(s) {
+                    map.insert(info.symbol.clone(), info);
+                }
+            }
+        }
+        let mut guard = self.symbol_info.lock().unwrap();
+        if guard.is_empty() {
+            *guard = map;
+        }
+        Ok(())
+    }
+
+    async fn symbol_info(&self, symbol: &str) -> Result<SymbolInfo, VenueError> {
+        self.load_exchange_info().await?;
+        let guard = self.symbol_info.lock().unwrap();
+        guard
+            .get(symbol)
+            .cloned()
+            .ok_or_else(|| VenueError::Rejected(format!("{symbol} is not a Binance USDⓈ-M perpetual")))
+    }
+
+    async fn find_algo_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError> {
+        match self
+            .request("GET", "/fapi/v1/algoOrder", vec![("clientAlgoId".into(), client_id.to_string())], true)
+            .await
+        {
+            Ok(json) => Ok(parse_algo_order_json(&json, client_id)),
+            Err(VenueError::Rejected(m)) if m.contains("-2013") || m.to_lowercase().contains("does not exist") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn cancel_symbol_orders(&self, symbol: &str) {
+        let _ = self
+            .request("DELETE", "/fapi/v1/allOpenOrders", vec![("symbol".into(), symbol.into())], true)
+            .await;
+        let _ = self
+            .request("DELETE", "/fapi/v1/algoOpenOrders", vec![("symbol".into(), symbol.into())], true)
+            .await;
+    }
+}
+
+#[async_trait]
+impl Venue for BinanceVenue {
+    fn name(&self) -> &'static str {
+        "binance-perp"
+    }
+
+    fn remember_symbol(&self, client_id: &str, symbol: &str) {
+        self.symbols_by_client.lock().unwrap().insert(client_id.to_string(), symbol.to_string());
+    }
+
+    async fn rules(&self, symbol: &str) -> Result<Rules, VenueError> {
+        let info = self.symbol_info(symbol).await?;
+        let book = self
+            .request("GET", "/fapi/v1/ticker/bookTicker", vec![("symbol".into(), symbol.to_string())], false)
+            .await?;
+        let bid = book.get("bidPrice").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+        let ask = book.get("askPrice").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+        let last_price = if bid > Decimal::ZERO && ask > Decimal::ZERO {
+            (bid + ask) / Decimal::from(2)
+        } else {
+            Decimal::ZERO
+        };
+        let spread_pct = if last_price > Decimal::ZERO && ask >= bid {
+            ((ask - bid) / last_price) * Decimal::from(100)
+        } else {
+            Decimal::ZERO
+        };
+        Ok(Rules {
+            tradable: info.tradable && last_price > Decimal::ZERO,
+            last_price,
+            spread_pct,
+            step_size: info.step_size,
+            min_qty: info.min_qty,
+            min_notional: info.min_notional,
+            tick_size: info.tick_size,
+            max_leverage: Decimal::from(20),
+            conversion_rate: Decimal::ONE,
+            note: None,
+        })
+    }
+
+    async fn account(&self) -> Result<AccountSnapshot, VenueError> {
+        let acct = self.request("GET", "/fapi/v2/account", vec![], true).await?;
+        let parse = |k: &str| -> Decimal {
+            acct.get(k).and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO)
+        };
+        let equity = parse("totalWalletBalance") + parse("totalUnrealizedProfit");
+        let pr = self.request("GET", "/fapi/v2/positionRisk", vec![], true).await?;
+        let mut positions = Vec::new();
+        let mut exposure = Decimal::ZERO;
+        if let Some(arr) = pr.as_array() {
+            for p in arr {
+                let amt = p.get("positionAmt").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+                if amt == Decimal::ZERO {
+                    continue;
+                }
+                let symbol = p.get("symbol").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let entry = p.get("entryPrice").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+                let mark = p.get("markPrice").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(entry);
+                positions.push(VenuePosition {
+                    symbol,
+                    side: if amt > Decimal::ZERO { Side::Long } else { Side::Short },
+                    qty: amt.abs(),
+                    entry_price: entry,
+                });
+                exposure += amt.abs() * if mark > Decimal::ZERO { mark } else { entry };
+            }
+        }
+        Ok(AccountSnapshot { equity, account_currency: "USDT".into(), positions, exposure_account: exposure })
+    }
+
+    async fn place_entry(&self, order: &Order) -> Result<Fill, VenueError> {
+        let info = self.symbol_info(&order.symbol).await?;
+        // Best-effort leverage/margin setup before the entry.
+        let _ = self
+            .request("POST", "/fapi/v1/leverage", vec![("symbol".into(), order.symbol.clone()), ("leverage".into(), self.leverage.to_string())], true)
+            .await;
+        let _ = self
+            .request("POST", "/fapi/v1/marginType", vec![("symbol".into(), order.symbol.clone()), ("marginType".into(), "ISOLATED".into())], true)
+            .await;
+        let params = entry_order_params(order, info.tick_size).map_err(VenueError::Rejected)?;
+        let resp = self.request("POST", "/fapi/v1/order", params, true).await?;
+        // Prefer the placement response; if it has no executed qty, look up by client id.
+        let parsed = parse_order_json(&resp, &order.client_id);
+        if let Some(p) = &parsed {
+            if p.filled_qty > Decimal::ZERO && p.status.has_fill() {
+                return Ok(Fill { filled_qty: p.filled_qty, avg_price: p.avg_price, status: p.status });
+            }
+        }
+        self.remember_symbol(&order.client_id, &order.symbol);
+        match self.find_order(&order.client_id).await? {
+            Some(o) => Ok(Fill { filled_qty: o.filled_qty, avg_price: o.avg_price, status: o.status }),
+            None => Ok(Fill {
+                filled_qty: parsed.as_ref().map(|p| p.filled_qty).unwrap_or(Decimal::ZERO),
+                avg_price: parsed.as_ref().map(|p| p.avg_price).unwrap_or(Decimal::ZERO),
+                status: VenueOrderStatus::New,
+            }),
+        }
+    }
+
+    async fn place_protection(&self, pos: &Position) -> Result<(), VenueError> {
+        let info = self.symbol_info(&pos.symbol).await?;
+        let exit_side = match pos.side {
+            Side::Long => "SELL",
+            Side::Short => "BUY",
+        };
+        let stop_trigger = round_to_step(pos.stop, info.tick_size);
+        let stop_cid = format!("{}-s", pos.client_id_base);
+        let params = algo_order_params(&pos.symbol, exit_side, "STOP_MARKET", pos.qty, stop_trigger, &stop_cid);
+        if let Err(e) = self.request("POST", "/fapi/v1/algoOrder", params, true).await {
+            // Idempotent retry: if this exact stop already exists at the exchange, treat as placed.
+            let duplicate = e.to_string().to_lowercase().contains("duplicate") || e.to_string().contains("-4116");
+            let exists = if duplicate { self.find_algo_order(&stop_cid).await.ok().flatten().is_some() } else { false };
+            if !exists {
+                return Err(VenueError::ProtectionFailed(format!("STOP_MARKET algo order failed: {e}")));
+            }
+        }
+        if let Some(tp) = pos.take_profit {
+            let tp_trigger = round_to_step(tp, info.tick_size);
+            let tp_cid = format!("{}-t", pos.client_id_base);
+            let params = algo_order_params(&pos.symbol, exit_side, "TAKE_PROFIT_MARKET", pos.qty, tp_trigger, &tp_cid);
+            if let Err(e) = self.request("POST", "/fapi/v1/algoOrder", params, true).await {
+                // The stop is what makes the position safe; log a failed target but stay protected.
+                tracing::warn!(symbol = %pos.symbol, error = %e, "take-profit algo order failed (stop is in place)");
+            }
+        }
+        Ok(())
+    }
+
+    async fn find_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError> {
+        let symbol = match self.symbols_by_client.lock().unwrap().get(client_id).cloned() {
+            Some(s) => s,
+            None => return Err(VenueError::Other(format!("no symbol remembered for client id {client_id}"))),
+        };
+        let res = self
+            .request(
+                "GET",
+                "/fapi/v1/order",
+                vec![("symbol".into(), symbol.clone()), ("origClientOrderId".into(), client_id.to_string())],
+                true,
+            )
+            .await;
+        match res {
+            Ok(json) => Ok(parse_order_json(&json, client_id)),
+            Err(VenueError::Rejected(m)) if m.contains("-2013") || m.to_lowercase().contains("does not exist") => {
+                // Not a regular order: try the conditional/algo order endpoint.
+                match self.find_algo_order(client_id).await {
+                    Ok(v) => Ok(v),
+                    Err(_) => Ok(None),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn close(&self, symbol: &str) -> Result<(), VenueError> {
+        self.cancel_symbol_orders(symbol).await;
+        let pr = self
+            .request("GET", "/fapi/v2/positionRisk", vec![("symbol".into(), symbol.to_string())], true)
+            .await?;
+        let arr = pr.as_array().cloned().unwrap_or_default();
+        let mut amt = Decimal::ZERO;
+        for p in &arr {
+            let a = p.get("positionAmt").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+            amt += a;
+        }
+        if amt == Decimal::ZERO {
+            return Ok(());
+        }
+        let side = if amt > Decimal::ZERO { "SELL" } else { "BUY" };
+        let cid = format!("nxclose{}", (now_ms() % 1_000_000_000_000) as u64);
+        let params = vec![
+            ("symbol".into(), symbol.to_string()),
+            ("side".into(), side.into()),
+            ("type".into(), "MARKET".into()),
+            ("quantity".into(), fmt_dec(amt.abs())),
+            ("reduceOnly".into(), "true".into()),
+            ("newClientOrderId".into(), cid),
+            ("newOrderRespType".into(), "RESULT".into()),
+        ];
+        self.request("POST", "/fapi/v1/order", params, true).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_signature_matches_known_vector() {
+        // Computed independently with Python hmac.new(b"secret", b"symbol=BTCUSDT&side=BUY", sha256)
+        assert_eq!(
+            sign_query("secret", "symbol=BTCUSDT&side=BUY"),
+            "83ef3517b61b829b8755e0f6dcff8b6b1c29f47ae72076ecd2aee6237ffbc10f"
+        );
+    }
+
+    #[test]
+    fn algo_stop_uses_new_endpoint_fields_not_old_stop_price() {
+        let p = algo_order_params("BTCUSDT", "sell", "STOP_MARKET", Decimal::from_str("0.5").unwrap(), Decimal::from_str("65000.5").unwrap(), "nxabc123-s");
+        let map: HashMap<_, _> = p.into_iter().collect();
+        assert_eq!(map.get("algoType").map(String::as_str), Some("CONDITIONAL"));
+        assert_eq!(map.get("type").map(String::as_str), Some("STOP_MARKET"));
+        assert_eq!(map.get("side").map(String::as_str), Some("SELL"));
+        assert_eq!(map.get("triggerPrice").map(String::as_str), Some("65000.5"));
+        assert_eq!(map.get("quantity").map(String::as_str), Some("0.5"));
+        assert_eq!(map.get("reduceOnly").map(String::as_str), Some("true"));
+        assert_eq!(map.get("clientAlgoId").map(String::as_str), Some("nxabc123-s"));
+        assert!(!map.contains_key("stopPrice"), "old param name is silently ignored by Binance");
+        assert!(!map.contains_key("newClientOrderId"));
+        // client id is truncated to Binance's 36 char limit
+        let long = "x".repeat(50);
+        let p = algo_order_params("BTCUSDT", "BUY", "STOP_MARKET", Decimal::ONE, Decimal::from(1), &long);
+        let id = p.into_iter().find(|(k, _)| k == "clientAlgoId").unwrap().1;
+        assert_eq!(id.len(), 36);
+    }
+
+    #[test]
+    fn entry_params_for_market_and_limit_orders() {
+        let tick = Decimal::from_str("0.01").unwrap();
+        let market = Order {
+            client_id: "cid-e".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Long,
+            qty: Decimal::from_str("1.25").unwrap(),
+            entry: Entry::Market,
+            reduce_only: false,
+        };
+        let p: HashMap<_, _> = entry_order_params(&market, tick).unwrap().into_iter().collect();
+        assert_eq!(p.get("type").map(String::as_str), Some("MARKET"));
+        assert_eq!(p.get("side").map(String::as_str), Some("BUY"));
+        assert_eq!(p.get("newClientOrderId").map(String::as_str), Some("cid-e"));
+        assert!(!p.contains_key("price"));
+
+        let limit = Order {
+            client_id: "cid-e2".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Short,
+            qty: Decimal::from_str("0.5").unwrap(),
+            entry: Entry::Limit { price: Decimal::from_str("65000.126").unwrap() },
+            reduce_only: false,
+        };
+        let p: HashMap<_, _> = entry_order_params(&limit, tick).unwrap().into_iter().collect();
+        assert_eq!(p.get("type").map(String::as_str), Some("LIMIT"));
+        assert_eq!(p.get("side").map(String::as_str), Some("SELL"));
+        assert_eq!(p.get("price").map(String::as_str), Some("65000.13"));
+        assert_eq!(p.get("timeInForce").map(String::as_str), Some("GTC"));
+    }
+
+    #[test]
+    fn parses_exchange_info_filters() {
+        let v: Value = serde_json::from_str(r#"{
+          "symbol":"BTCUSDT","status":"TRADING","contractType":"PERPETUAL",
+          "filters":[
+            {"filterType":"PRICE_FILTER","tickSize":"0.10"},
+            {"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001"},
+            {"filterType":"MIN_NOTIONAL","notional":"100"}
+          ]
+        }"#).unwrap();
+        let info = parse_exchange_symbol(&v).unwrap();
+        assert!(info.tradable);
+        assert_eq!(info.step_size, Decimal::from_str("0.001").unwrap());
+        assert_eq!(info.min_qty, Decimal::from_str("0.001").unwrap());
+        assert_eq!(info.tick_size, Decimal::from_str("0.1").unwrap());
+        assert_eq!(info.min_notional, Decimal::from_str("100").unwrap());
+        let mut v2 = v.clone();
+        v2["status"] = Value::String("BREAK".into());
+        assert!(!parse_exchange_symbol(&v2).unwrap().tradable);
+    }
+
+    #[test]
+    fn parses_order_and_algo_order_responses() {
+        let o: Value = serde_json::from_str(r#"{
+          "orderId": 123, "clientOrderId":"nxabc-e", "status":"FILLED",
+          "executedQty":"0.5", "avgPrice":"65000.0", "cumQuote":"32500"
+        }"#).unwrap();
+        let parsed = parse_order_json(&o, "nxabc-e").unwrap();
+        assert_eq!(parsed.status, VenueOrderStatus::Filled);
+        assert_eq!(parsed.filled_qty, Decimal::from_str("0.5").unwrap());
+        assert_eq!(parsed.avg_price, Decimal::from_str("65000").unwrap());
+
+        let partial: Value = serde_json::from_str(r#"{
+          "orderId": 124, "clientOrderId":"nxabc-e", "status":"PARTIALLY_FILLED",
+          "executedQty":"0.25", "avgPrice":"0", "cumQuote":"16250"
+        }"#).unwrap();
+        let parsed = parse_order_json(&partial, "nxabc-e").unwrap();
+        assert_eq!(parsed.status, VenueOrderStatus::PartiallyFilled);
+        assert_eq!(parsed.avg_price, Decimal::from_str("65000").unwrap());
+
+        let algo: Value = serde_json::from_str(r#"{
+          "algoId": 999, "clientAlgoId":"nxabc-s", "algoStatus":"NEW", "algoType":"CONDITIONAL",
+          "triggerPrice":"64000", "quantity":"0.5", "side":"SELL", "symbol":"BTCUSDT"
+        }"#).unwrap();
+        let a = parse_algo_order_json(&algo, "nxabc-s").unwrap();
+        assert_eq!(a.status, VenueOrderStatus::New);
+        let finished: Value = serde_json::from_str(r#"{"algoStatus":"FINISHED","executedQty":"0.5","avgPrice":"64000"}"#).unwrap();
+        let a = parse_algo_order_json(&finished, "nxabc-s").unwrap();
+        assert_eq!(a.status, VenueOrderStatus::Filled);
+        assert_eq!(a.filled_qty, Decimal::from_str("0.5").unwrap());
+    }
+}

@@ -1,0 +1,317 @@
+//! Fake venue used by the engine test suite: it can fill, partially fill, time out
+//! (with or without a fill on the exchange), reject entries, reject protection orders,
+//! fail closes and disconnect. Dangerous bugs show up here before real money does.
+
+use super::*;
+use crate::risk::floor_to_step;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Clone, Debug)]
+pub enum EntryMode {
+    Fill,
+    /// Fill `fraction` of the requested quantity (rounded down to step).
+    Partial(Decimal),
+    /// Request times out; if `fills` is true the order actually filled on the exchange.
+    Timeout { fills: bool },
+    /// Transport error; if `fills` is true the order actually filled on the exchange.
+    Network { fills: bool },
+    Reject(String),
+}
+
+pub struct FakeInner {
+    pub rules: Rules,
+    pub equity: Decimal,
+    pub account_currency: String,
+    pub positions: Vec<VenuePosition>,
+    pub orders: HashMap<String, VenueOrder>,
+    pub entry_orders: Vec<Order>,
+    pub protection_attempts: Vec<Position>,
+    pub protections: Vec<Position>,
+    pub closed: Vec<String>,
+    pub entry_mode: EntryMode,
+    pub protection_error: Option<String>,
+    pub close_error: Option<String>,
+    pub protection_calls: usize,
+    pub close_calls: usize,
+    pub account_error: Option<String>,
+    pub rules_error: Option<String>,
+}
+
+pub struct FakeVenue {
+    inner: Mutex<FakeInner>,
+}
+
+impl Default for FakeVenue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeVenue {
+    pub fn new() -> Self {
+        let rules = Rules {
+            tradable: true,
+            last_price: Decimal::from(100),
+            spread_pct: Decimal::new(2, 2), // 0.02%
+            step_size: Decimal::new(1, 3),   // 0.001
+            min_qty: Decimal::new(1, 3),
+            min_notional: Decimal::from(5),
+            tick_size: Decimal::new(1, 2),
+            max_leverage: Decimal::from(20),
+            conversion_rate: Decimal::ONE,
+            note: None,
+        };
+        Self {
+            inner: Mutex::new(FakeInner {
+                rules,
+                equity: Decimal::from(1000),
+                account_currency: "USDT".into(),
+                positions: Vec::new(),
+                orders: HashMap::new(),
+                entry_orders: Vec::new(),
+                protection_attempts: Vec::new(),
+                protections: Vec::new(),
+                closed: Vec::new(),
+                entry_mode: EntryMode::Fill,
+                protection_error: None,
+                close_error: None,
+                protection_calls: 0,
+                close_calls: 0,
+                account_error: None,
+                rules_error: None,
+            }),
+        }
+    }
+
+    pub fn set_entry_mode(&self, mode: EntryMode) {
+        self.inner.lock().unwrap().entry_mode = mode;
+    }
+    pub fn set_protection_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().protection_error = err;
+    }
+    pub fn set_close_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().close_error = err;
+    }
+    pub fn set_rules(&self, f: impl FnOnce(&mut Rules)) {
+        f(&mut self.inner.lock().unwrap().rules);
+    }
+    pub fn set_equity(&self, equity: Decimal) {
+        self.inner.lock().unwrap().equity = equity;
+    }
+    pub fn add_position(&self, p: VenuePosition) {
+        self.inner.lock().unwrap().positions.push(p);
+    }
+    pub fn seed_order(&self, order: VenueOrder, position: Option<VenuePosition>) {
+        let mut g = self.inner.lock().unwrap();
+        g.orders.insert(order.client_id.clone(), order);
+        if let Some(p) = position {
+            g.positions.push(p);
+        }
+    }
+    pub fn entry_orders(&self) -> Vec<Order> {
+        self.inner.lock().unwrap().entry_orders.clone()
+    }
+    pub fn protections(&self) -> Vec<Position> {
+        self.inner.lock().unwrap().protections.clone()
+    }
+    pub fn protection_attempts(&self) -> Vec<Position> {
+        self.inner.lock().unwrap().protection_attempts.clone()
+    }
+    pub fn closed(&self) -> Vec<String> {
+        self.inner.lock().unwrap().closed.clone()
+    }
+    pub fn protection_calls(&self) -> usize {
+        self.inner.lock().unwrap().protection_calls
+    }
+    pub fn close_calls(&self) -> usize {
+        self.inner.lock().unwrap().close_calls
+    }
+    pub fn positions(&self) -> Vec<VenuePosition> {
+        self.inner.lock().unwrap().positions.clone()
+    }
+    pub fn order(&self, client_id: &str) -> Option<VenueOrder> {
+        self.inner.lock().unwrap().orders.get(client_id).cloned()
+    }
+
+    fn apply_fill(inner: &mut FakeInner, symbol: &str, side: Side, qty: Decimal, price: Decimal) {
+        // Net against opposite-side positions on the same symbol, otherwise add.
+        if let Some(idx) = inner.positions.iter().position(|p| p.symbol == symbol && p.side == side.exit_side()) {
+            let pos = &mut inner.positions[idx];
+            if pos.qty > qty {
+                pos.qty -= qty;
+            } else {
+                inner.positions.remove(idx);
+            }
+            return;
+        }
+        if let Some(pos) = inner.positions.iter_mut().find(|p| p.symbol == symbol && p.side == side) {
+            let total = pos.qty + qty;
+            pos.entry_price = (pos.entry_price * pos.qty + price * qty) / total;
+            pos.qty = total;
+            return;
+        }
+        inner.positions.push(VenuePosition { symbol: symbol.to_string(), side, qty, entry_price: price });
+    }
+}
+
+#[async_trait]
+impl Venue for FakeVenue {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    async fn rules(&self, _symbol: &str) -> Result<Rules, VenueError> {
+        let g = self.inner.lock().unwrap();
+        if let Some(e) = &g.rules_error {
+            return Err(VenueError::Rejected(e.clone()));
+        }
+        Ok(g.rules.clone())
+    }
+
+    async fn account(&self) -> Result<AccountSnapshot, VenueError> {
+        let g = self.inner.lock().unwrap();
+        if let Some(e) = &g.account_error {
+            return Err(VenueError::Rejected(e.clone()));
+        }
+        let exposure: Decimal = g
+            .positions
+            .iter()
+            .map(|p| p.qty * p.entry_price * g.rules.conversion_rate)
+            .sum();
+        Ok(AccountSnapshot {
+            equity: g.equity,
+            account_currency: g.account_currency.clone(),
+            positions: g.positions.clone(),
+            exposure_account: exposure,
+        })
+    }
+
+    async fn place_entry(&self, order: &Order) -> Result<Fill, VenueError> {
+        let mut g = self.inner.lock().unwrap();
+        g.entry_orders.push(order.clone());
+        let mode = g.entry_mode.clone();
+        let price = g.rules.last_price;
+        let step = g.rules.step_size;
+        match mode {
+            EntryMode::Fill => {
+                g.orders.insert(
+                    order.client_id.clone(),
+                    VenueOrder {
+                        client_id: order.client_id.clone(),
+                        status: VenueOrderStatus::Filled,
+                        filled_qty: order.qty,
+                        avg_price: price,
+                    },
+                );
+                Self::apply_fill(&mut g, &order.symbol, order.side, order.qty, price);
+                Ok(Fill { filled_qty: order.qty, avg_price: price, status: VenueOrderStatus::Filled })
+            }
+            EntryMode::Partial(frac) => {
+                let filled = floor_to_step(order.qty * frac, step);
+                let st = if filled > Decimal::ZERO { VenueOrderStatus::Filled } else { VenueOrderStatus::New };
+                g.orders.insert(
+                    order.client_id.clone(),
+                    VenueOrder {
+                        client_id: order.client_id.clone(),
+                        status: st,
+                        filled_qty: filled,
+                        avg_price: if filled > Decimal::ZERO { price } else { Decimal::ZERO },
+                    },
+                );
+                if filled > Decimal::ZERO {
+                    Self::apply_fill(&mut g, &order.symbol, order.side, filled, price);
+                }
+                Ok(Fill { filled_qty: filled, avg_price: price, status: st })
+            }
+            EntryMode::Timeout { fills } => {
+                if fills {
+                    g.orders.insert(
+                        order.client_id.clone(),
+                        VenueOrder {
+                            client_id: order.client_id.clone(),
+                            status: VenueOrderStatus::Filled,
+                            filled_qty: order.qty,
+                            avg_price: price,
+                        },
+                    );
+                    Self::apply_fill(&mut g, &order.symbol, order.side, order.qty, price);
+                }
+                Err(VenueError::Timeout("fake entry timeout".into()))
+            }
+            EntryMode::Network { fills } => {
+                if fills {
+                    g.orders.insert(
+                        order.client_id.clone(),
+                        VenueOrder {
+                            client_id: order.client_id.clone(),
+                            status: VenueOrderStatus::Filled,
+                            filled_qty: order.qty,
+                            avg_price: price,
+                        },
+                    );
+                    Self::apply_fill(&mut g, &order.symbol, order.side, order.qty, price);
+                }
+                Err(VenueError::Network("fake network reset".into()))
+            }
+            EntryMode::Reject(msg) => {
+                g.orders.insert(
+                    order.client_id.clone(),
+                    VenueOrder {
+                        client_id: order.client_id.clone(),
+                        status: VenueOrderStatus::Rejected,
+                        filled_qty: Decimal::ZERO,
+                        avg_price: Decimal::ZERO,
+                    },
+                );
+                Err(VenueError::Rejected(msg))
+            }
+        }
+    }
+
+    async fn place_protection(&self, pos: &Position) -> Result<(), VenueError> {
+        let mut g = self.inner.lock().unwrap();
+        g.protection_calls += 1;
+        g.protection_attempts.push(pos.clone());
+        if let Some(e) = &g.protection_error {
+            return Err(VenueError::ProtectionFailed(e.clone()));
+        }
+        g.protections.push(pos.clone());
+        g.orders.insert(
+            format!("{}-s", pos.client_id_base),
+            VenueOrder {
+                client_id: format!("{}-s", pos.client_id_base),
+                status: VenueOrderStatus::New,
+                filled_qty: Decimal::ZERO,
+                avg_price: Decimal::ZERO,
+            },
+        );
+        if pos.take_profit.is_some() {
+            g.orders.insert(
+                format!("{}-t", pos.client_id_base),
+                VenueOrder {
+                    client_id: format!("{}-t", pos.client_id_base),
+                    status: VenueOrderStatus::New,
+                    filled_qty: Decimal::ZERO,
+                    avg_price: Decimal::ZERO,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    async fn find_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError> {
+        Ok(self.inner.lock().unwrap().orders.get(client_id).cloned())
+    }
+
+    async fn close(&self, symbol: &str) -> Result<(), VenueError> {
+        let mut g = self.inner.lock().unwrap();
+        g.close_calls += 1;
+        if let Some(e) = &g.close_error {
+            return Err(VenueError::Rejected(e.clone()));
+        }
+        g.closed.push(symbol.to_string());
+        g.positions.retain(|p| p.symbol != symbol);
+        Ok(())
+    }
+}

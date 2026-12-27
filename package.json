@@ -11,8 +11,5 @@
   },
   "engines": {
     "node": ">=22.5.0"
-  },
-  "dependencies": {
-    "teleproto": "^1.229.0"
   }
 }

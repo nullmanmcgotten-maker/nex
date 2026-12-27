@@ -17,6 +17,8 @@ const bridge = require('./pybridge');
 const { createSweeper } = require('./sweep');
 const { createPaper } = require('./paper');
 const { createLive } = require('./live');
+const { createEngineClient } = require('../src/engineClient');
+const { createEngineBridge } = require('../src/engineBridge');
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const HOST_OK = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
@@ -37,9 +39,24 @@ function createLabApi(opts = {}) {
   const jobs = new Map();
   const sweeper = opts.sweeper || createSweeper({ store, library, dataDir: store.dataDir });
   const paper = opts.paper || createPaper({ store, library, runner, dataDir: store.dataDir });
-  const live = opts.live || createLive({ paper, dataDir: store.dataDir, env: opts.env, fetchImpl: opts.liveFetch });
-  const syncLive = async id => { try { await live.process(id); } catch (_) {} };
-  async function paperPass() { await paper.schedulerPass(); for (const id of Object.keys(live.status().accounts)) await syncLive(id); }
+  // Legacy direct-order executor is retired (lab/live.js). Fresh paper
+  // signals are bridged to the Rust engine instead; engine failures never
+  // break the Lab scheduler.
+  const live = opts.live || createLive({ paper, dataDir: store.dataDir, env: opts.env });
+  let engineClient = opts.engineClient;
+  if (engineClient === undefined) {
+    try { engineClient = process.env.NEXUS_ENGINE_BRIDGE === '0' ? null : createEngineClient(); } catch (_) { engineClient = null; }
+  }
+  const engineBridge = opts.engineBridge !== undefined ? opts.engineBridge
+    : (engineClient && process.env.NEXUS_ENGINE_BRIDGE !== '0' ? createEngineBridge({ client: engineClient }) : null);
+  const pushPaperToEngine = () => {
+    if (!engineBridge) return;
+    try { Promise.resolve(engineBridge.pushPaperSignals(paper.liveSignals())).catch(() => {}); } catch (_) {}
+  };
+  async function paperPass() {
+    await paper.schedulerPass();
+    if (engineBridge) { try { await engineBridge.pushPaperSignals(paper.liveSignals()); } catch (_) {} }
+  }
   let paperTimer = null;
   const startScheduler = () => { if (paperTimer) return; paperTimer = setInterval(() => { paperPass().catch(() => {}); }, 30e3); if (paperTimer.unref) paperTimer.unref(); };
 
@@ -170,25 +187,25 @@ function createLabApi(opts = {}) {
       if (p === '/api/lab/paper' && m === 'GET') return send(res, 200, { accounts: paper.list() });
       if (p === '/api/lab/paper/start' && m === 'POST') {
         const b = await readBody(req); let a; try { a = paper.create(b); } catch (e) { return send(res, 400, { error: e.message }); }
-        paper.tick(a.id).then(() => syncLive(a.id)).catch(() => {}); return send(res, 200, { id: a.id });
+        paper.tick(a.id).then(() => pushPaperToEngine()).catch(() => {}); return send(res, 200, { id: a.id });
       }
       if (p === '/api/lab/paper/status' && m === 'POST') { const b = await readBody(req); if (!['running', 'paused'].includes(b.status)) return send(res, 400, { error: 'status must be running or paused' }); const a = paper.setStatus(String(b.id), b.status); return a ? send(res, 200, { ok: true }) : send(res, 404, { error: 'Unknown account' }); }
       if (p === '/api/lab/paper/delete' && m === 'POST') { const b = await readBody(req); live.disarm(String(b.id)); return send(res, 200, { removed: paper.remove(String(b.id)) }); }
-      if (p === '/api/lab/paper/tick' && m === 'POST') { const b = await readBody(req); try { const a = await paper.tick(String(b.id), { force: true }); await syncLive(a.id); return send(res, 200, { ok: true, lastError: a.lastError }); } catch (e) { return send(res, 400, { error: e.message }); } }
+      if (p === '/api/lab/paper/tick' && m === 'POST') { const b = await readBody(req); try { const a = await paper.tick(String(b.id), { force: true }); pushPaperToEngine(); return send(res, 200, { ok: true, lastError: a.lastError }); } catch (e) { return send(res, 400, { error: e.message }); } }
       if (p.startsWith('/api/lab/paper/') && m === 'GET') { const a = paper.get(p.split('/').pop()); return a ? send(res, 200, a) : send(res, 404, { error: 'Unknown account' }); }
       if (p === '/api/lab/live-signals' && m === 'GET') return send(res, 200, { signals: paper.liveSignals() });
-      // ── live execution (dry-run + testnet by default; see lab/live.js) ──
+      // ── live execution: RETIRED here. Only the Rust engine sends orders. ──
       if (p === '/api/lab/live' && m === 'GET') return send(res, 200, live.status());
-      if (p === '/api/lab/live/arm' && m === 'POST') { const b = await readBody(req); try { return send(res, 200, live.arm(String(b.paperId), b)); } catch (e) { return send(res, 400, { error: e.message }); } }
-      if (p === '/api/lab/live/disarm' && m === 'POST') { const b = await readBody(req); return send(res, 200, live.disarm(String(b.paperId))); }
-      if (p === '/api/lab/live/kill' && m === 'POST') return send(res, 200, await live.kill());
-      if (p === '/api/lab/live/reset' && m === 'POST') return send(res, 200, live.reset());
+      if (p === '/api/lab/live/arm' && m === 'POST') return send(res, 410, { error: 'Legacy live execution is disabled. Orders go through the Rust engine — use the Execution Engine panel (/api/engine/*).', retired: true });
+      if (p === '/api/lab/live/disarm' && m === 'POST') { const b = await readBody(req); return send(res, 200, { ...live.disarm(String(b.paperId)), retired: true }); }
+      if (p === '/api/lab/live/kill' && m === 'POST') return send(res, 410, { error: 'Legacy live execution is disabled. Use the engine kill switch (POST /api/engine/kill).', retired: true });
+      if (p === '/api/lab/live/reset' && m === 'POST') return send(res, 410, { error: 'Legacy live execution is disabled.', retired: true });
       return send(res, 404, { error: 'Unknown Lab endpoint' });
     } catch (e) {
       if (e instanceof LabDataError) return send(res, 400, { error: e.message });
       return send(res, e.code === 413 || e.code === 400 ? e.code : 500, { error: e.message || 'Lab error' });
     }
   }
-  return { handle, store, library, runner, sweeper, paper, live, startScheduler };
+  return { handle, store, library, runner, sweeper, paper, live, engineBridge, startScheduler };
 }
 module.exports = { createLabApi };

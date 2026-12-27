@@ -1,0 +1,166 @@
+//! Venue trait + shared order/account types. One implementation per exchange:
+//! `binance.rs` for USDⓈ-M perps, `oanda.rs` for forex, `fake.rs` for tests.
+
+pub mod binance;
+pub mod fake;
+pub mod oanda;
+
+use crate::signal::{Entry, Side};
+use async_trait::async_trait;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Rules {
+    pub tradable: bool,
+    #[serde(with = "crate::signal::dec_str")]
+    pub last_price: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub spread_pct: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub step_size: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub min_qty: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub min_notional: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub tick_size: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub max_leverage: Decimal,
+    /// Quote currency -> account currency conversion (1 for USDT-quoted perps).
+    #[serde(with = "crate::signal::dec_str")]
+    pub conversion_rate: Decimal,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VenuePosition {
+    pub symbol: String,
+    pub side: Side,
+    #[serde(with = "crate::signal::dec_str")]
+    pub qty: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub entry_price: Decimal,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountSnapshot {
+    #[serde(with = "crate::signal::dec_str")]
+    pub equity: Decimal,
+    pub account_currency: String,
+    pub positions: Vec<VenuePosition>,
+    /// Sum of open position notionals in account currency.
+    #[serde(with = "crate::signal::dec_str")]
+    pub exposure_account: Decimal,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Order {
+    pub client_id: String,
+    pub symbol: String,
+    /// Direction of the position being opened.
+    pub side: Side,
+    #[serde(with = "crate::signal::dec_str")]
+    pub qty: Decimal,
+    pub entry: Entry,
+    pub reduce_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueOrderStatus {
+    New,
+    PartiallyFilled,
+    Filled,
+    Canceled,
+    Rejected,
+    Expired,
+}
+
+impl VenueOrderStatus {
+    pub fn is_terminal_failure(&self) -> bool {
+        matches!(self, VenueOrderStatus::Canceled | VenueOrderStatus::Rejected | VenueOrderStatus::Expired)
+    }
+    pub fn has_fill(&self) -> bool {
+        matches!(self, VenueOrderStatus::Filled | VenueOrderStatus::PartiallyFilled)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Fill {
+    #[serde(with = "crate::signal::dec_str")]
+    pub filled_qty: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub avg_price: Decimal,
+    pub status: VenueOrderStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Position {
+    pub client_id_base: String,
+    pub symbol: String,
+    pub side: Side,
+    #[serde(with = "crate::signal::dec_str")]
+    pub qty: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub entry_price: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub stop: Decimal,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub take_profit: Option<Decimal>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VenueOrder {
+    pub client_id: String,
+    pub status: VenueOrderStatus,
+    #[serde(with = "crate::signal::dec_str")]
+    pub filled_qty: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub avg_price: Decimal,
+}
+
+#[derive(Clone, Debug)]
+pub enum VenueError {
+    /// The request may or may not have reached the exchange. Maps to UNKNOWN, never FAILED.
+    Timeout(String),
+    /// Transport failure after the request was sent; also ambiguous.
+    Network(String),
+    /// Exchange explicitly refused the request.
+    Rejected(String),
+    /// A protection order was refused.
+    ProtectionFailed(String),
+    Other(String),
+}
+
+impl VenueError {
+    pub fn is_ambiguous(&self) -> bool {
+        matches!(self, VenueError::Timeout(_) | VenueError::Network(_) | VenueError::Other(_))
+    }
+}
+
+impl fmt::Display for VenueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VenueError::Timeout(m) => write!(f, "timeout: {m}"),
+            VenueError::Network(m) => write!(f, "network: {m}"),
+            VenueError::Rejected(m) => write!(f, "rejected: {m}"),
+            VenueError::ProtectionFailed(m) => write!(f, "protection failed: {m}"),
+            VenueError::Other(m) => write!(f, "error: {m}"),
+        }
+    }
+}
+
+#[async_trait]
+pub trait Venue: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn rules(&self, symbol: &str) -> Result<Rules, VenueError>;
+    async fn account(&self) -> Result<AccountSnapshot, VenueError>;
+    async fn place_entry(&self, order: &Order) -> Result<Fill, VenueError>;
+    async fn place_protection(&self, pos: &Position) -> Result<(), VenueError>;
+    async fn find_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError>;
+    async fn close(&self, symbol: &str) -> Result<(), VenueError>;
+    /// Venues whose lookup needs a symbol (Binance) cache it here before sending or reconciling.
+    fn remember_symbol(&self, _client_id: &str, _symbol: &str) {}
+}

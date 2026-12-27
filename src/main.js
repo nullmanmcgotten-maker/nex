@@ -128,6 +128,7 @@ function initEnvWorkspace() {
     if (activeTab === 'expert' && typeof renderExpertTools === 'function') renderExpertTools();
     if (activeTab === 'macro' && typeof renderMacroDashboard === 'function') renderMacroDashboard();
     if (activeTab === 'lab' && typeof labOnShow === 'function') labOnShow();
+    if (activeTab === 'tradesignals' && typeof window.renderEnginePanel === 'function') window.renderEnginePanel();
     // 3. Kick the live feeds for the newly selected environment
     if (env === 'forex') {
       if (typeof fetchLiveForex === 'function') fetchLiveForex();
@@ -231,7 +232,7 @@ function initTabs() {
       if (btn.dataset.tab==='perps') renderPerpAlertHistory();
       if (btn.dataset.tab==='perps') { updateSignalTrackOutcomes(); renderSignalTrackRecord(); renderNewListingsPanel(); }
       if (btn.dataset.tab==='dexscreen' && !_dexResults.length) loadDexScreener();
-      if (btn.dataset.tab==='tradesignals') { renderTradeSignalsTab(); renderTelegramSignalsPanel(); if (!_tgSignals.length) loadTelegramSignals(); }
+      if (btn.dataset.tab==='tradesignals') { if (typeof window.renderEnginePanel === 'function') window.renderEnginePanel(); renderTradeSignalsTab(); renderTelegramSignalsPanel(); if (!_tgSignals.length) loadTelegramSignals(); }
       if (btn.dataset.tab==='alpha')        renderAlphaFeedsTab();
       if (btn.dataset.tab==='lab' && window.labOnShow) labOnShow();
     });

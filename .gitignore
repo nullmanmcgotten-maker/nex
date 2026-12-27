@@ -7,6 +7,23 @@ data/
 .env.*
 config.json
 config.local.json
+secret.key
+
+# Telegram sessions, bot databases and local signal-bot state (Phase 0)
+*.session
+*.session-journal
+signals.db
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+signal-bot/config.json
+signal-bot/.env
+signal-bot/state.json
+signal-bot/outcomes.json
+
+# Rust build output
+engine/target/
 
 # Python virtual environments & caches
 env/

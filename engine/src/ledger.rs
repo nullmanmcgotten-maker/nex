@@ -1,0 +1,572 @@
+//! SQLite ledger: one row per trade, an audit row for every state change.
+//! All writes are committed before any network call is made (write-ahead SENDING).
+
+use crate::modes::Mode;
+use crate::signal::Signal;
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result as SqlResult};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::Mutex;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TradeStatus {
+    Received,
+    Approved,
+    Rejected,
+    Sending,
+    Unknown,
+    Filled,
+    Protected,
+    Closed,
+    Failed,
+    Shadow,
+    Paper,
+}
+
+impl TradeStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TradeStatus::Received => "RECEIVED",
+            TradeStatus::Approved => "APPROVED",
+            TradeStatus::Rejected => "REJECTED",
+            TradeStatus::Sending => "SENDING",
+            TradeStatus::Unknown => "UNKNOWN",
+            TradeStatus::Filled => "FILLED",
+            TradeStatus::Protected => "PROTECTED",
+            TradeStatus::Closed => "CLOSED",
+            TradeStatus::Failed => "FAILED",
+            TradeStatus::Shadow => "SHADOW",
+            TradeStatus::Paper => "PAPER",
+        }
+    }
+    pub fn parse(s: &str) -> Option<TradeStatus> {
+        match s {
+            "RECEIVED" => Some(TradeStatus::Received),
+            "APPROVED" => Some(TradeStatus::Approved),
+            "REJECTED" => Some(TradeStatus::Rejected),
+            "SENDING" => Some(TradeStatus::Sending),
+            "UNKNOWN" => Some(TradeStatus::Unknown),
+            "FILLED" => Some(TradeStatus::Filled),
+            "PROTECTED" => Some(TradeStatus::Protected),
+            "CLOSED" => Some(TradeStatus::Closed),
+            "FAILED" => Some(TradeStatus::Failed),
+            "SHADOW" => Some(TradeStatus::Shadow),
+            "PAPER" => Some(TradeStatus::Paper),
+            _ => None,
+        }
+    }
+}
+
+fn opt_dec(s: Option<String>) -> Option<Decimal> {
+    s.and_then(|v| Decimal::from_str(&v).ok())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Trade {
+    pub id: String,
+    pub source: String,
+    pub venue: String,
+    pub symbol: String,
+    pub side: crate::signal::Side,
+    pub entry_type: String,
+    #[serde(with = "crate::signal::dec_opt_str")]
+    pub entry_price: Option<Decimal>,
+    #[serde(with = "crate::signal::dec_str")]
+    pub stop: Decimal,
+    #[serde(with = "crate::signal::dec_opt_str")]
+    pub take_profit: Option<Decimal>,
+    #[serde(with = "crate::signal::dec_str")]
+    pub qty: Decimal,
+    pub status: TradeStatus,
+    pub mode: Mode,
+    pub reason: Option<String>,
+    pub client_id_base: String,
+    #[serde(with = "crate::signal::dec_opt_str")]
+    pub filled_qty: Option<Decimal>,
+    #[serde(with = "crate::signal::dec_opt_str")]
+    pub avg_fill_price: Option<Decimal>,
+    #[serde(with = "crate::signal::dec_opt_str")]
+    pub exit_price: Option<Decimal>,
+    #[serde(with = "crate::signal::dec_opt_str")]
+    pub realized_pnl: Option<Decimal>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub candle_close_at: Option<i64>,
+    pub signal_at: i64,
+    pub order_sent_at: Option<i64>,
+    pub fill_at: Option<i64>,
+    pub closed_at: Option<i64>,
+    pub expires_at: i64,
+}
+
+impl Trade {
+    pub fn entry_client_id(&self) -> String {
+        format!("{}-e", self.client_id_base)
+    }
+    pub fn stop_client_id(&self) -> String {
+        format!("{}-s", self.client_id_base)
+    }
+    pub fn tp_client_id(&self) -> String {
+        format!("{}-t", self.client_id_base)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditRow {
+    pub id: i64,
+    pub trade_id: String,
+    pub ts: i64,
+    pub from_status: Option<String>,
+    pub to_status: String,
+    pub reason: Option<String>,
+}
+
+const TRADE_COLS: &str = "id, source, venue, symbol, side, entry_type, entry_price, stop, take_profit, qty, status, mode, reason, client_id_base, filled_qty, avg_fill_price, exit_price, realized_pnl, created_at, updated_at, candle_close_at, signal_at, order_sent_at, fill_at, closed_at, expires_at";
+
+fn row_to_trade(row: &rusqlite::Row<'_>) -> SqlResult<Trade> {
+    let side_s: String = row.get(4)?;
+    let status_s: String = row.get(10)?;
+    let mode_s: String = row.get(11)?;
+    let side = crate::signal::Side::parse(&side_s)
+        .ok_or_else(|| rusqlite::Error::InvalidColumnType(4, "side".into(), rusqlite::types::Type::Text))?;
+    let status = TradeStatus::parse(&status_s)
+        .ok_or_else(|| rusqlite::Error::InvalidColumnType(10, "status".into(), rusqlite::types::Type::Text))?;
+    let mode = Mode::parse(&mode_s)
+        .ok_or_else(|| rusqlite::Error::InvalidColumnType(11, "mode".into(), rusqlite::types::Type::Text))?;
+    let stop_s: String = row.get(7)?;
+    let qty_s: String = row.get(9)?;
+    Ok(Trade {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        venue: row.get(2)?,
+        symbol: row.get(3)?,
+        side,
+        entry_type: row.get(5)?,
+        entry_price: opt_dec(row.get(6)?),
+        stop: Decimal::from_str(&stop_s).unwrap_or_default(),
+        take_profit: opt_dec(row.get(8)?),
+        qty: Decimal::from_str(&qty_s).unwrap_or_default(),
+        status,
+        mode,
+        reason: row.get(12)?,
+        client_id_base: row.get(13)?,
+        filled_qty: opt_dec(row.get(14)?),
+        avg_fill_price: opt_dec(row.get(15)?),
+        exit_price: opt_dec(row.get(16)?),
+        realized_pnl: opt_dec(row.get(17)?),
+        created_at: row.get(18)?,
+        updated_at: row.get(19)?,
+        candle_close_at: row.get(20)?,
+        signal_at: row.get(21)?,
+        order_sent_at: row.get(22)?,
+        fill_at: row.get(23)?,
+        closed_at: row.get(24)?,
+        expires_at: row.get(25)?,
+    })
+}
+
+fn ds(d: Decimal) -> String {
+    d.normalize().to_string()
+}
+
+fn allowed_field(col: &str) -> bool {
+    matches!(
+        col,
+        "qty" | "filled_qty" | "avg_fill_price" | "exit_price" | "realized_pnl"
+            | "order_sent_at" | "fill_at" | "closed_at" | "reason" | "client_id_base" | "mode"
+            | "expires_at"
+    )
+}
+
+pub struct Ledger {
+    conn: Mutex<Connection>,
+}
+
+impl Ledger {
+    pub fn open(path: &Path) -> SqlResult<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> SqlResult<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> SqlResult<Self> {
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            CREATE TABLE IF NOT EXISTS trades (
+              id TEXT PRIMARY KEY,
+              source TEXT NOT NULL,
+              venue TEXT NOT NULL,
+              symbol TEXT NOT NULL,
+              side TEXT NOT NULL,
+              entry_type TEXT NOT NULL,
+              entry_price TEXT,
+              stop TEXT NOT NULL,
+              take_profit TEXT,
+              qty TEXT NOT NULL DEFAULT '0',
+              status TEXT NOT NULL,
+              mode TEXT NOT NULL,
+              reason TEXT,
+              client_id_base TEXT NOT NULL,
+              filled_qty TEXT,
+              avg_fill_price TEXT,
+              exit_price TEXT,
+              realized_pnl TEXT,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              candle_close_at INTEGER,
+              signal_at INTEGER NOT NULL,
+              order_sent_at INTEGER,
+              fill_at INTEGER,
+              closed_at INTEGER,
+              expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
+            CREATE INDEX IF NOT EXISTS idx_trades_source ON trades(source);
+            CREATE TABLE IF NOT EXISTS audit (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              trade_id TEXT NOT NULL,
+              ts INTEGER NOT NULL,
+              from_status TEXT,
+              to_status TEXT NOT NULL,
+              reason TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_trade ON audit(trade_id);
+            CREATE TABLE IF NOT EXISTS meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS source_modes (
+              source TEXT PRIMARY KEY,
+              mode TEXT NOT NULL,
+              updated_at INTEGER NOT NULL,
+              reason TEXT
+            );
+            "#,
+        )?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    /// Insert a RECEIVED trade. Returns false when the signal id already exists (dedupe).
+    pub fn insert_received(
+        &self,
+        s: &Signal,
+        mode: Mode,
+        client_base: &str,
+        now: i64,
+    ) -> SqlResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (etype, eprice) = match &s.entry {
+            crate::signal::Entry::Market => ("market", None),
+            crate::signal::Entry::Limit { price } => ("limit", Some(ds(*price))),
+        };
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO trades (id, source, venue, symbol, side, entry_type, entry_price, stop, take_profit, qty, status, mode, reason, client_id_base, created_at, updated_at, candle_close_at, signal_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '0', 'RECEIVED', ?10, 'signal received', ?11, ?12, ?13, ?14, ?13, ?15)",
+            params![
+                s.id,
+                s.source,
+                s.venue,
+                s.symbol,
+                s.side.as_str(),
+                etype,
+                eprice,
+                ds(s.stop),
+                s.take_profit.map(ds),
+                mode.as_str(),
+                client_base,
+                s.created_at,
+                now,
+                s.candle_close_at,
+                s.expires_at
+            ],
+        )?;
+        if n == 1 {
+            tx.execute(
+                "INSERT INTO audit (trade_id, ts, from_status, to_status, reason) VALUES (?1, ?2, NULL, 'RECEIVED', 'signal received')",
+                params![s.id, now],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        } else {
+            tx.commit()?;
+            Ok(false)
+        }
+    }
+
+    pub fn get(&self, id: &str) -> SqlResult<Option<Trade>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!("SELECT {TRADE_COLS} FROM trades WHERE id = ?1");
+        conn.query_row(&sql, params![id], row_to_trade).optional()
+    }
+
+    pub fn list(&self) -> SqlResult<Vec<Trade>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!("SELECT {TRADE_COLS} FROM trades ORDER BY created_at ASC, id ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_trade)?;
+        rows.collect()
+    }
+
+    pub fn by_status(&self, statuses: &[TradeStatus]) -> SqlResult<Vec<Trade>> {
+        if statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders = statuses.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT {TRADE_COLS} FROM trades WHERE status IN ({placeholders}) ORDER BY created_at ASC, id ASC"
+        );
+        let vals: Vec<Value> = statuses.iter().map(|s| Value::Text(s.as_str().to_string())).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(vals), row_to_trade)?;
+        rows.collect()
+    }
+
+    /// Atomic status transition with audit row. Returns false if the current status is not in `expected`.
+    pub fn transition(
+        &self,
+        id: &str,
+        expected: &[TradeStatus],
+        to: TradeStatus,
+        reason: Option<&str>,
+        now: i64,
+        fields: &[(&str, Option<String>)],
+    ) -> SqlResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let cur: Option<String> = tx
+            .query_row("SELECT status FROM trades WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        let Some(cur) = cur else { return Ok(false) };
+        if !expected.is_empty() && !expected.iter().any(|s| s.as_str() == cur) {
+            return Ok(false);
+        }
+        let mut sets: Vec<String> = vec![
+            "status = ?".into(),
+            "updated_at = ?".into(),
+            "reason = COALESCE(?, reason)".into(),
+        ];
+        let mut vals: Vec<Value> = vec![
+            Value::Text(to.as_str().to_string()),
+            Value::Integer(now),
+            reason.map(|r| Value::Text(r.to_string())).unwrap_or(Value::Null),
+        ];
+        for (col, val) in fields {
+            if !allowed_field(col) {
+                return Err(rusqlite::Error::InvalidParameterName(format!("disallowed column {col}")));
+            }
+            sets.push(format!("{col} = ?"));
+            vals.push(val.clone().map(Value::Text).unwrap_or(Value::Null));
+        }
+        vals.push(Value::Text(id.to_string()));
+        vals.push(Value::Text(cur.clone()));
+        let sql = format!(
+            "UPDATE trades SET {} WHERE id = ? AND status = ?",
+            sets.join(", ")
+        );
+        let n = tx.execute(&sql, params_from_iter(vals))?;
+        if n != 1 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO audit (trade_id, ts, from_status, to_status, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, now, cur, to.as_str(), reason],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Patch non-status fields (used for storing the approved quantity while awaiting approval).
+    pub fn patch(&self, id: &str, fields: &[(&str, Option<String>)], now: i64) -> SqlResult<()> {
+        if fields.is_empty() {
+            return Ok(());
+        }
+        let mut sets: Vec<String> = vec!["updated_at = ?".into()];
+        let mut vals: Vec<Value> = vec![Value::Integer(now)];
+        for (col, val) in fields {
+            if !allowed_field(col) {
+                return Err(rusqlite::Error::InvalidParameterName(format!("disallowed column {col}")));
+            }
+            sets.push(format!("{col} = ?"));
+            vals.push(val.clone().map(Value::Text).unwrap_or(Value::Null));
+        }
+        vals.push(Value::Text(id.to_string()));
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            &format!("UPDATE trades SET {} WHERE id = ?", sets.join(", ")),
+            params_from_iter(vals),
+        )?;
+        Ok(())
+    }
+
+    pub fn audit_for(&self, trade_id: &str) -> SqlResult<Vec<AuditRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, trade_id, ts, from_status, to_status, reason FROM audit WHERE trade_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![trade_id], |r| {
+            Ok(AuditRow {
+                id: r.get(0)?,
+                trade_id: r.get(1)?,
+                ts: r.get(2)?,
+                from_status: r.get(3)?,
+                to_status: r.get(4)?,
+                reason: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn recent_audit(&self, limit: usize) -> SqlResult<Vec<AuditRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, trade_id, ts, from_status, to_status, reason FROM audit ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(AuditRow {
+                id: r.get(0)?,
+                trade_id: r.get(1)?,
+                ts: r.get(2)?,
+                from_status: r.get(3)?,
+                to_status: r.get(4)?,
+                reason: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn meta_get(&self, key: &str) -> SqlResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional()
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn mode_get(&self, source: &str) -> SqlResult<Option<Mode>> {
+        let conn = self.conn.lock().unwrap();
+        let s: Option<String> = conn
+            .query_row("SELECT mode FROM source_modes WHERE source = ?1", params![source], |r| r.get(0))
+            .optional()?;
+        Ok(s.and_then(|v| Mode::parse(&v)))
+    }
+
+    pub fn mode_set(&self, source: &str, mode: Mode, reason: &str, now: i64) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO source_modes (source, mode, updated_at, reason) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(source) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at, reason = excluded.reason",
+            params![source, mode.as_str(), now, reason],
+        )?;
+        Ok(())
+    }
+
+    pub fn all_modes(&self) -> SqlResult<Vec<(String, Mode, i64, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT source, mode, updated_at, reason FROM source_modes ORDER BY source")?;
+        let rows = stmt.query_map([], |r| {
+            let source: String = r.get(0)?;
+            let mode: String = r.get(1)?;
+            let updated_at: i64 = r.get(2)?;
+            let reason: Option<String> = r.get(3)?;
+            Ok((source, Mode::parse(&mode).unwrap_or(Mode::Shadow), updated_at, reason))
+        })?;
+        rows.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal::{dec, Entry, Side, Signal};
+
+    fn sig(id: &str) -> Signal {
+        Signal {
+            id: id.into(),
+            source: "manual".into(),
+            venue: "binance-perp".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Long,
+            entry: Entry::Market,
+            stop: dec("98"),
+            take_profit: Some(dec("105")),
+            created_at: 1000,
+            expires_at: 2000,
+            candle_close_at: None,
+        }
+    }
+
+    #[test]
+    fn write_ahead_dedupe_and_audit() {
+        let l = Ledger::open_in_memory().unwrap();
+        assert!(l.insert_received(&sig("s1"), Mode::Auto, "base1", 1500).unwrap());
+        // resend of the same signal id is ignored
+        assert!(!l.insert_received(&sig("s1"), Mode::Auto, "base1", 1501).unwrap());
+        let t = l.get("s1").unwrap().unwrap();
+        assert_eq!(t.status, TradeStatus::Received);
+        assert_eq!(t.stop, dec("98"));
+        assert_eq!(t.entry_client_id(), "base1-e");
+
+        assert!(l
+            .transition("s1", &[TradeStatus::Received], TradeStatus::Approved, Some("ok"), 1600, &[("qty", Some("1.5".into()))])
+            .unwrap());
+        assert!(l
+            .transition("s1", &[TradeStatus::Approved], TradeStatus::Sending, Some("sent"), 1601, &[("order_sent_at", Some("1601".into()))])
+            .unwrap());
+        // wrong expected status does nothing
+        assert!(!l
+            .transition("s1", &[TradeStatus::Approved], TradeStatus::Filled, Some("bad"), 1602, &[])
+            .unwrap());
+        let t = l.get("s1").unwrap().unwrap();
+        assert_eq!(t.status, TradeStatus::Sending);
+        assert_eq!(t.qty, dec("1.5"));
+        assert_eq!(t.order_sent_at, Some(1601));
+
+        let audit = l.audit_for("s1").unwrap();
+        let statuses: Vec<_> = audit.iter().map(|a| a.to_status.as_str()).collect();
+        assert_eq!(statuses, vec!["RECEIVED", "APPROVED", "SENDING"]);
+        assert_eq!(audit[1].from_status.as_deref(), Some("RECEIVED"));
+    }
+
+    #[test]
+    fn disallowed_columns_are_refused() {
+        let l = Ledger::open_in_memory().unwrap();
+        l.insert_received(&sig("s2"), Mode::Auto, "base", 1).unwrap();
+        let res = l.patch("s2", &[("status; DROP TABLE trades", Some("X".into()))], 2);
+        assert!(res.is_err());
+        assert!(l.get("s2").unwrap().is_some());
+    }
+
+    #[test]
+    fn meta_and_modes_persist() {
+        let l = Ledger::open_in_memory().unwrap();
+        l.meta_set("halted", "1").unwrap();
+        assert_eq!(l.meta_get("halted").unwrap().as_deref(), Some("1"));
+        l.mode_set("telegram:-1", Mode::Shadow, "init", 10).unwrap();
+        assert_eq!(l.mode_get("telegram:-1").unwrap(), Some(Mode::Shadow));
+        l.mode_set("telegram:-1", Mode::Paper, "promoted", 20).unwrap();
+        assert_eq!(l.mode_get("telegram:-1").unwrap(), Some(Mode::Paper));
+        assert_eq!(l.all_modes().unwrap().len(), 1);
+    }
+}

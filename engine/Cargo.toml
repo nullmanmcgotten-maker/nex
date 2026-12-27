@@ -1,0 +1,34 @@
+[package]
+name = "nexus-engine"
+version = "0.1.0"
+edition = "2021"
+description = "NEXUS trading engine: risk gate, executor, SQLite ledger, reconciliation and venue adapters"
+
+[lib]
+name = "nexus_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nexus-engine"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+
+[profile.dev]
+opt-level = 1

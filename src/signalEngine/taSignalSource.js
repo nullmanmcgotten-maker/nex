@@ -4,11 +4,11 @@
  * Telegram calls.
  *
  * Previously: indicators.js's bias only ever showed up as a badge on a
- * chart you had to be looking at. This module puts it through the exact
- * same pipe everything else uses — store.saveSignal() as status='pending',
- * then approvalBot.sendApprovalRequest() — so a Nexus-detected setup gets
- * the same Telegram Approve/Reject tap, and on approval, the same
- * bridge.py -> TonyBot risk-gated execution. Nothing here places a trade;
+ * chart you had to be looking at. This module saves a proposal via
+ * store.saveSignal() for the Trade Signals feed and hands it to the
+ * `onSignal` callback, which the server wires to the Rust engine
+ * (engineBridge.pushTaSignal -> POST /signals, source "nexus-ta"). The
+ * engine owns mode, risk gate and execution. Nothing here places a trade;
  * it only ever proposes one.
  *
  * Built directly from a review of ~40 of the user's own closed perp trades:
@@ -139,10 +139,12 @@ class TaSignalSource {
    * @param {object} opts - overrides for DEFAULTS, typically from config.json's signalEngine.taSource
    */
   constructor(store, approvalBot, log, opts) {
+    const { onSignal, ...cfgOpts } = opts || {};
     this.store = store;
     this.approvalBot = approvalBot;
+    this.onSignal = typeof onSignal === 'function' ? onSignal : null;
     this.log = log || (() => {});
-    this.cfg = Object.assign({}, DEFAULTS, opts || {});
+    this.cfg = Object.assign({}, DEFAULTS, cfgOpts);
     // sizing is a nested config block — merge it one level deep so a
     // partial override (e.g. just { minTradesForKelly: 10 }) doesn't wipe
     // out the rest of sizing.DEFAULTS.
@@ -331,6 +333,17 @@ class TaSignalSource {
       return;
     }
     this.log('info', 'nexus_ta signal saved', { id, coin, direction, confidence: confidence.toFixed(2) });
+
+    // Bridge the proposal into the Rust engine (source "nexus-ta"). The
+    // engine owns mode/risk/execution; failure here never blocks the scan.
+    if (this.onSignal) {
+      try {
+        const out = this.onSignal(sig);
+        if (out && typeof out.catch === 'function') out.catch((e) => this.log('warn', 'taSource engine bridge failed', { id, err: e.message }));
+      } catch (e) {
+        this.log('warn', 'taSource engine bridge failed', { id, err: e.message });
+      }
+    }
 
     if (this.approvalBot) {
       try {

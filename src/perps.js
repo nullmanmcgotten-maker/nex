@@ -1326,6 +1326,7 @@ function renderTradeSignalsTab() {
   const el = document.getElementById('tradeSignalsPanel');
   if (!el) return;
   if (typeof window.renderLabSignals === 'function') window.renderLabSignals();
+  if (typeof window.renderEnginePanel === 'function') window.renderEnginePanel();
   const strong = getActionableSignals();
   const extreme = (window._perpsAll || []).filter(isFundingExtreme).sort((a,b)=>Math.abs(b.fundingRate)-Math.abs(a.fundingRate)).slice(0,8);
   const arb = (window._arbOpportunities || []).slice(0, 8);
