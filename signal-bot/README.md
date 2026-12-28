@@ -5,9 +5,13 @@ Python reader for the Rust engine. Telegram is read with Telethon events
 `gate.py`, tracked in Shadow (`shadow.py`), and only tradeable calls are posted
 to `http://127.0.0.1:8787/signals` with `X-Nexus-Secret`.
 
-Every group starts in Shadow. No Telegram call can place an order until the
-engine's per-source mode is promoted (Shadow -> Paper -> Approve-each ->
-Auto-small -> Auto), which the engine owns and the sender cannot change.
+Every group starts in Shadow. No Telegram call can place an order until an
+operator promotes that source's mode in the engine (Shadow -> Paper ->
+Approve-each -> Auto-small -> Auto): via the dashboard **Trade Signals →
+⚙ Execution Engine → Modes**, `POST /modes`, or the engine config. The
+sender cannot change its own mode; the engine auto-demotes a source one step
+on a breach. Promotion is manual today (the qualification helper is not wired
+to a scheduler); only `auto_small` and `auto` send entries automatically.
 
 ## Files
 

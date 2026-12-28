@@ -62,12 +62,33 @@ Credentials and the shared secret are server-side only:
 | Python signal-bot | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (+ `signal-bot/session` file), `NEXUS_ENGINE_SECRET` or `data/secrets.json` | Reads groups, hard-gates setups, starts in Shadow |
 | Both | `NEXUS_DATA` (default `data`), `NEXUS_ENGINE_CONFIG` (default `data/engine/config.json`), `NEXUS_ENGINE_URL` (Node only, default `http://127.0.0.1:8787`) | Loopback URLs only |
 
+**Where auto trading happens:** only inside the Rust engine, in
+`Engine::submit_signal` / `send_approved_locked` (`engine/src/executor.rs`).
+The Node server and Python signal-bot only post signals to `POST /signals`.
+When a signal arrives the engine resolves that source's mode
+(`engine/src/modes.rs`): `shadow` and `paper` never send orders,
+`approve_each` waits for the operator approval button, and `auto_small` /
+`auto` run the risk gate and send the entry automatically (`auto_small` uses
+tighter caps from `auto_small_factor`). Manual tickets default to `auto`,
+skip the approval queue, and always run the full risk gate.
+
+Signals arrive from: the Lab paper scheduler every 30 s (`strategy:<id>`),
+the NEXUS TA scanner when enabled (`nexus-ta`), `signal-bot/` for Telegram
+groups (`telegram:<group>`), and the dashboard manual ticket form (`manual`).
+Unset sources default to `shadow`, so nothing auto-trades until you promote a
+source in **Trade Signals → ⚙ Execution Engine → Modes** (or `POST /modes`,
+or `modes` in `data/engine/config.json`). Promotion is operator-driven today;
+the engine auto-demotes one step on a daily-loss/drawdown breach or kill, but
+does not promote sources on its own. The reconciler and risk watcher timers
+run inside the engine; see `engine/README.md` for the full lifecycle.
+
 **Safety order:** start the engine in `venue: "fake"` (no credentials,
 offline) and walk a manual ticket and an approval through the dashboard
 first; then switch to `binance-perp` + `mode: "testnet"` with tiny
 `maxPositionUsd`; only after that consider mainnet/live. Telegram sources
-start in Shadow and are promoted per-source by the engine, never by the
-sender.
+start in Shadow; the sender can never change a source mode, and operator
+promotion happens only through the engine (dashboard, `POST /modes`, or
+config).
 
 **Kill switch:** the dashboard red button or `POST /api/engine/kill` (or the
 engine's `POST /kill`). It cancels working orders, closes open positions,

@@ -253,7 +253,7 @@
           <select id="engModeValue" class="inp">${modeOptions('shadow')}</select></div>
         <button type="submit" class="btn-sm">Set source mode</button>
       </form>
-      <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:6px;">The engine owns promotion/demotion. Manual overrides here are recorded in the ledger with reason “set by operator”; breaches still auto-demote.</div>`;
+      <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:6px;">Entries are sent automatically only in <b>Auto small</b> or <b>Auto</b> (Shadow/Paper never send; Approve each waits for approval; manual tickets default to Auto and still pass the risk gate). Changes here are recorded with reason “set by operator”; breaches still auto-demote one step.</div>`;
 
     // Audit
     const audit = (st.audit || []).slice(0, 40);

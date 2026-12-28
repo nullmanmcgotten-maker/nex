@@ -6,6 +6,58 @@ the dashboard) posts signals to this engine over loopback HTTP. The engine
 owns the risk gate, sizing, per-source modes, the SQLite write-ahead ledger,
 reconciliation, the kill switch and the Binance/OANDA venue adapters.
 
+## Signal flow and where automatic trading happens
+
+Automatic trading happens **only in this engine**, in `Engine::submit_signal`
+→ `Engine::send_approved_locked` (`src/executor.rs`), when the source's
+resolved mode is `auto_small` or `auto` (or a manual ticket, which defaults to
+`auto`). `shadow` and `paper` never send orders; `approve_each` waits for an
+operator `POST /approve/{id}`, which re-runs the risk gate and then sends.
+
+1. A source posts a signal to `POST /signals` (or sets `mode` in
+   `data/engine/config.json` for startup defaults).
+   - Lab paper strategies: Node scheduler every 30 s bridges pending entries as
+     `source: "strategy:<id>"` (`lab/api.js` → `src/engineBridge.js`).
+   - NEXUS TA proposals: `source: "nexus-ta"` via the same bridge.
+   - Telegram: `signal-bot/` posts gated setups as `source: "telegram:<group>"`.
+   - Manual ticket: dashboard → Node `/api/engine/signal` → engine with the
+     dedicated manual key, `source: "manual"`.
+2. `resolve_mode` (`src/modes.rs`) picks the mode: stored ledger override →
+   config `modes` rule (exact, `prefix*`, or `family:*`) → default (`shadow`,
+   except `manual` → `auto`).
+3. The mode is applied in `submit_signal_locked`:
+
+| Mode | Behaviour |
+| --- | --- |
+| `shadow` | Recorded as `SHADOW`; no order. |
+| `paper` | Recorded as `PAPER`; no order. |
+| `approve_each` | Runs the risk gate, stops at `RECEIVED`/`awaiting_approval`; operator approval re-checks the risk gate and sends. Manual tickets skip this queue. |
+| `auto_small` | Risk gate + automatic entry with tightened caps from `RiskConfig::small(auto_small_factor)`. |
+| `auto` | Risk gate + automatic entry at configured caps. |
+
+4. When sending: ledger `RECEIVED` → `APPROVED` → `SENDING` (written before
+   the network call) → venue `place_entry` → `FILLED` or `UNKNOWN` or
+   `FAILED` → `PROTECTED` (stop/target placed) → `CLOSED` (stop/target fill,
+   manual close, or kill). A shared `trade_lock` serialises the risk check and
+   entry send so concurrent signals cannot both pass the limits. If the stop
+   cannot be placed the engine immediately closes the position; the reconciler
+   retries while the ledger row remains `FILLED`.
+5. Background loops in `src/main.rs`: the reconciler (`reconcile_interval_ms`,
+   default 5 s) resolves pending/unknown entries, expires unfilled limits,
+   protects fills, re-checks protected stops/targets, cancels siblings on a
+   fill, and retries failed closes while halted. The risk watcher
+   (`risk_interval_ms`, default 5 s) trips the kill switch on daily-loss or
+   drawdown breach and auto-demotes modes on breaches.
+
+**When does auto trading actually start?** Only after an operator promotes a
+source via the dashboard (**Trade Signals → ⚙ Execution Engine → Modes**),
+`POST /modes`, or config `modes`. Unset sources default to `shadow`; `manual`
+defaults to `auto` but still goes through the full risk gate (it only skips
+the approval queue). The engine auto-demotes on breaches, but promotion is
+manual today — `modes::maybe_promote` has qualification rules in code but is
+not wired to a scheduler. `src/main.rs` starts the reconciler and risk watcher
+timers; the Node server starts the Lab paper scheduler.
+
 ## Endpoints (127.0.0.1:8787, loopback bind enforced)
 
 | Method | Path | Auth | Purpose |
@@ -96,8 +148,10 @@ See `engine.example.json`. Fields (camelCase aliases accepted for `risk`):
   `maxSpreadPct`, `maxPriceMovePct`, `maxLeverage`
 - `modes`: per-source starting modes (`shadow`, `paper`, `approve_each`,
   `auto_small`, `auto`; wildcard keys like `telegram:*` / `strategy:*`
-  supported). Unset sources: Telegram/first-seen strategies start in
-  `shadow`, `manual` starts in `auto`.
+  supported). Unset sources start in `shadow`; `manual` starts in `auto`
+  (still risk-gated, but skips `approve_each`). `auto_small` and `auto` are
+  the modes that send entries automatically; runtime overrides set through
+  `POST /modes` are stored in the ledger and take precedence over config.
 - `auto_small_factor`: multiplier applied to risk/size caps in `auto_small`
 - `addr`, `db_path`, `kill_file`, `ws_enabled`, `ws_interval`
 - `reconcile_interval_ms`, `risk_interval_ms`, `unknown_grace_ms`
