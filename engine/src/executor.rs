@@ -11,8 +11,9 @@ use crate::venue::{AccountSnapshot, Order, Position, Rules, Venue};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
@@ -92,6 +93,13 @@ pub struct Engine {
     pub venue: Arc<dyn Venue>,
     pub config: EngineConfig,
     pub halted: AtomicBool,
+    /// Serializes the risk check and the send for every new/appproved signal, so two
+    /// concurrent signals cannot both pass the position/exposure limits before either
+    /// one is recorded on the exchange.
+    pub trade_lock: tokio::sync::Mutex<()>,
+    /// Entries currently inside the `place_entry` network call in this process. The
+    /// reconciler must not treat a not-yet-visible in-flight order as missing/failed.
+    in_flight: StdMutex<HashSet<String>>,
 }
 
 impl Engine {
@@ -106,7 +114,27 @@ impl Engine {
             halted = true;
             let _ = ledger.meta_set("halted", "1");
         }
-        Self { ledger, venue, config, halted: AtomicBool::new(halted) }
+        Self {
+            ledger,
+            venue,
+            config,
+            halted: AtomicBool::new(halted),
+            trade_lock: tokio::sync::Mutex::new(()),
+            in_flight: StdMutex::new(HashSet::new()),
+        }
+    }
+
+    pub(crate) fn mark_in_flight(&self, id: &str, active: bool) {
+        let mut set = self.in_flight.lock().unwrap();
+        if active {
+            set.insert(id.to_string());
+        } else {
+            set.remove(id);
+        }
+    }
+
+    pub(crate) fn is_in_flight(&self, id: &str) -> bool {
+        self.in_flight.lock().unwrap().contains(id)
     }
 
     pub fn kill_file_exists(&self) -> bool {
@@ -219,7 +247,13 @@ impl Engine {
     }
 
     /// Submit a signal (or manual order). Idempotent by signal id.
+    /// The shared lock spans the risk check, ledger approval and entry send.
     pub async fn submit_signal(&self, signal: Signal) -> Result<SubmitOutcome, EngineError> {
+        let _guard = self.trade_lock.lock().await;
+        self.submit_signal_locked(signal).await
+    }
+
+    async fn submit_signal_locked(&self, signal: Signal) -> Result<SubmitOutcome, EngineError> {
         signal.validate().map_err(EngineError::BadRequest)?;
         if !self.config.venue_matches(&signal.venue) {
             return Err(EngineError::BadRequest(format!(
@@ -319,7 +353,7 @@ impl Engine {
                 if !ok {
                     return Err(EngineError::Conflict("trade changed while approving".into()));
                 }
-                let t = self.send_approved(&signal.id).await?;
+                let t = self.send_approved_locked(&signal.id).await?;
                 Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: Some(t.qty), duplicate: false })
             }
         }
@@ -327,6 +361,11 @@ impl Engine {
 
     /// Operator approval for an Approve-each signal. Re-runs the full risk gate first.
     pub async fn approve(&self, id: &str) -> Result<SubmitOutcome, EngineError> {
+        let _guard = self.trade_lock.lock().await;
+        self.approve_locked(id).await
+    }
+
+    async fn approve_locked(&self, id: &str) -> Result<SubmitOutcome, EngineError> {
         let trade = self
             .ledger
             .get(id)?
@@ -369,7 +408,7 @@ impl Engine {
                 if !ok {
                     return Err(EngineError::Conflict("trade changed while approving".into()));
                 }
-                let t = self.send_approved(id).await?;
+                let t = self.send_approved_locked(id).await?;
                 Ok(SubmitOutcome { id: t.id, status: t.status, reason: t.reason, qty: Some(t.qty), duplicate: false })
             }
         }
@@ -377,6 +416,11 @@ impl Engine {
 
     /// APPROVED -> SENDING (written to SQLite first) -> place entry -> FILLED / UNKNOWN / FAILED.
     pub async fn send_approved(&self, id: &str) -> Result<Trade, EngineError> {
+        let _guard = self.trade_lock.lock().await;
+        self.send_approved_locked(id).await
+    }
+
+    async fn send_approved_locked(&self, id: &str) -> Result<Trade, EngineError> {
         let trade = self.ledger.get(id)?.ok_or_else(|| EngineError::NotFound(id.into()))?;
         if trade.status != TradeStatus::Approved {
             return Err(EngineError::Conflict(format!("trade {id} is not APPROVED")));
@@ -409,7 +453,20 @@ impl Engine {
             entry,
             reduce_only: false,
         };
-        match self.venue.place_entry(&order).await {
+        self.mark_in_flight(id, true);
+        let placed = self.venue.place_entry(&order).await;
+        let result = self.record_entry_placement(id, &trade, placed).await;
+        self.mark_in_flight(id, false);
+        result
+    }
+
+    async fn record_entry_placement(
+        &self,
+        id: &str,
+        trade: &Trade,
+        placed: Result<crate::venue::Fill, crate::venue::VenueError>,
+    ) -> Result<Trade, EngineError> {
+        match placed {
             Ok(fill) => {
                 if fill.filled_qty > Decimal::ZERO {
                     let now = now_ms();
@@ -714,7 +771,8 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_without_order_becomes_failed_on_lookup() {
-        let (e, v) = engine();
+        let (mut e, v) = engine();
+        e.config.unknown_grace_ms = 0;
         v.set_entry_mode(EntryMode::Timeout { fills: false });
         let out = e.submit_signal(signal("s-timeout2", "manual")).await.unwrap();
         assert_eq!(out.status, TradeStatus::Unknown);
@@ -800,6 +858,7 @@ mod tests {
         let mut cfg = EngineConfig::default();
         cfg.venue = "binance-perp".into();
         cfg.kill_file = unique_kill("restart");
+        cfg.unknown_grace_ms = 0;
         let e = engine_with(v.clone(), cfg.clone());
         let s = signal("s-crash-a", "manual");
         let base = client_id_base(&s.id);
@@ -1022,4 +1081,61 @@ mod tests {
         let out2 = e.submit_signal(signal("s-cfg-mode", "telegram:-998")).await.unwrap();
         assert_eq!(out2.status, TradeStatus::Protected);
     }
+    #[tokio::test]
+    async fn unknown_lookup_respects_grace_before_marking_failed() {
+        let (mut e, v) = engine();
+        e.config.unknown_grace_ms = 60_000;
+        v.set_entry_mode(EntryMode::Timeout { fills: false });
+        let out = e.submit_signal(signal("s-grace", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Unknown);
+        e.reconcile_once().await.unwrap();
+        assert_eq!(e.ledger.get("s-grace").unwrap().unwrap().status, TradeStatus::Unknown);
+        // age the send timestamp beyond the grace window
+        let old = now_ms() - 60_001;
+        e.ledger.patch("s-grace", &[("order_sent_at", Some(old.to_string()))], now_ms()).unwrap();
+        e.reconcile_once().await.unwrap();
+        assert_eq!(e.ledger.get("s-grace").unwrap().unwrap().status, TradeStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn reconciler_skips_entry_still_in_flight_local_send() {
+        let (mut e, v) = engine();
+        e.config.unknown_grace_ms = 0;
+        v.set_entry_mode(EntryMode::Timeout { fills: false });
+        let out = e.submit_signal(signal("s-inflight", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Unknown);
+        e.mark_in_flight("s-inflight", true);
+        e.reconcile_once().await.unwrap();
+        assert_eq!(e.ledger.get("s-inflight").unwrap().unwrap().status, TradeStatus::Unknown);
+        e.mark_in_flight("s-inflight", false);
+        e.reconcile_once().await.unwrap();
+        assert_eq!(e.ledger.get("s-inflight").unwrap().unwrap().status, TradeStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn concurrent_signals_cannot_both_pass_position_limits() {
+        let (mut e, v) = engine();
+        e.config.risk.max_open = 1;
+        v.set_entry_delay_ms(80);
+        let e = Arc::new(e);
+        let a = {
+            let e = e.clone();
+            tokio::spawn(async move { e.submit_signal(signal("s-conc-a", "manual")).await.unwrap() })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let b = {
+            let e = e.clone();
+            tokio::spawn(async move { e.submit_signal(signal("s-conc-b", "manual")).await.unwrap() })
+        };
+        let (ra, rb) = tokio::join!(a, b);
+        let ra = ra.unwrap();
+        let rb = rb.unwrap();
+        let statuses = [ra.status, rb.status];
+        assert!(statuses.contains(&TradeStatus::Protected), "{statuses:?}");
+        assert!(statuses.contains(&TradeStatus::Rejected), "{statuses:?}");
+        let rejected = if ra.status == TradeStatus::Rejected { ra } else { rb };
+        assert!(rejected.reason.unwrap_or_default().contains("max_open"));
+        assert_eq!(v.entry_orders().len(), 1);
+    }
+
 }

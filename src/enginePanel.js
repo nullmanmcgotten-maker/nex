@@ -149,7 +149,7 @@
       setBadge('ONLINE · NOT READY', 'var(--amber)', 'var(--amber)');
       const h = D.health || {};
       statusBody.innerHTML = `<div style="color:var(--amber);">Engine is up (venue ${escHtml(h.venue || '?')}, halted: ${h.halted ? 'yes' : 'no'}) but the status call failed: ${escHtml(D.error || D.code || 'unknown error')}</div>
-        <div style="color:var(--muted);margin-top:6px;">${D.code === 'engine_not_configured' ? 'No shared secret found. Start the Rust engine once so it writes data/secrets.json keys.engineSecret, or set NEXUS_ENGINE_SECRET for both server and engine.' : 'Check that the Node server and the Rust engine use the same secrets.json / NEXUS_ENGINE_SECRET.'}</div>`;
+        <div style="color:var(--muted);margin-top:6px;">${D.code === 'engine_not_configured' ? 'No engine or manual secret found. Start the Rust engine once so it writes data/secrets.json keys.engineSecret and keys.manualSecret, or set NEXUS_ENGINE_SECRET and NEXUS_MANUAL_SECRET for both server and engine.' : 'Check that the Node server and the Rust engine use the same secrets.json / NEXUS_ENGINE_SECRET, and that manual tickets have NEXUS_MANUAL_SECRET / keys.manualSecret.'}</div>`;
       clear();
       return;
     }

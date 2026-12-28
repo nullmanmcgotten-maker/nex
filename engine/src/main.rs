@@ -12,18 +12,29 @@ use nexus_engine::venue::oanda::OandaVenue;
 use nexus_engine::venue::Venue;
 use nexus_engine::api;
 use rust_decimal::prelude::ToPrimitive;
-use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-fn load_or_create_secret(data_dir: &Path) -> Result<String, String> {
-    if let Ok(s) = std::env::var("NEXUS_ENGINE_SECRET") {
-        if !s.trim().is_empty() {
-            return Ok(s);
-        }
+/// 32 random bytes from the operating system CSPRNG (`getrandom` / getrandom(2)).
+fn generate_secret_hex() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("secure random generator failed: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
+/// Load or create the two independent credentials:
+///   keys.engineSecret  — status/kill/modes/apprends and non-manual signals
+///   keys.manualSecret  — ONLY manual tickets (`source: "manual"`), so possession of the
+///                        general engine secret cannot bypass Approve-each as a manual order.
+/// Generated values come from the system CSPRNG and are written with mode 0600.
+fn load_or_create_secrets(data_dir: &Path) -> Result<(String, String), String> {
+    let env_engine = std::env::var("NEXUS_ENGINE_SECRET").ok().filter(|s| !s.trim().is_empty());
+    let env_manual = std::env::var("NEXUS_MANUAL_SECRET").ok().filter(|s| !s.trim().is_empty());
+    if let (Some(e), Some(m)) = (env_engine.clone(), env_manual.clone()) {
+        return Ok((e, m));
     }
     let _ = std::fs::create_dir_all(data_dir);
     let path = data_dir.join("secrets.json");
@@ -31,31 +42,58 @@ fn load_or_create_secret(data_dir: &Path) -> Result<String, String> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({ "version": 1, "keys": {} }));
-    if let Some(existing) = root
+    let existing_engine = root
         .get("keys")
         .and_then(|k| k.get("engineSecret"))
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(existing.to_string());
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+    let existing_manual = root
+        .get("keys")
+        .and_then(|k| k.get("manualSecret"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+
+    let mut dirty = false;
+    let engine = match env_engine.clone() {
+        Some(s) => s,
+        None => match existing_engine {
+            Some(s) => s,
+            None => {
+                let s = generate_secret_hex()?;
+                dirty = true;
+                s
+            }
+        },
+    };
+    let manual = match env_manual.clone() {
+        Some(s) => s,
+        None => match existing_manual {
+            Some(s) => s,
+            None => {
+                let s = generate_secret_hex()?;
+                dirty = true;
+                s
+            }
+        },
+    };
+    if dirty {
+        if !root.get("keys").map(|k| k.is_object()).unwrap_or(false) {
+            root["keys"] = serde_json::json!({});
+        }
+        if env_engine.is_none() || root.get("keys").and_then(|k| k.get("engineSecret")).is_none() {
+            root["keys"]["engineSecret"] = serde_json::Value::String(engine.clone());
+        }
+        if env_manual.is_none() || root.get("keys").and_then(|k| k.get("manualSecret")).is_none() {
+            root["keys"]["manualSecret"] = serde_json::Value::String(manual.clone());
+        }
+        let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        tracing::info!(path = %path.display(), "generated engine/manual secrets in data/secrets.json (mode 0600)");
     }
-    // Generate a fresh 32-byte hex secret without extra dependencies.
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let mut hasher = Sha256::new();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    let stack_addr = &nanos as *const _ as usize;
-    hasher.update(stack_addr.to_le_bytes());
-    let secret = hex::encode(hasher.finalize());
-    if !root.get("keys").map(|k| k.is_object()).unwrap_or(false) {
-        root["keys"] = serde_json::json!({});
-    }
-    root["keys"]["engineSecret"] = serde_json::Value::String(secret.clone());
-    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    tracing::info!(path = %path.display(), "generated engine shared secret in data/secrets.json (mode 0600)");
-    Ok(secret)
+    Ok((engine, manual))
 }
 
 #[tokio::main]
@@ -94,7 +132,7 @@ async fn run() -> Result<(), String> {
         cfg.db_path = data_dir.join("engine").join("engine.db").to_string_lossy().to_string();
     }
 
-    let secret = load_or_create_secret(&data_dir)?;
+    let (secret, manual_secret) = load_or_create_secrets(&data_dir)?;
     let ledger = Arc::new(Ledger::open(Path::new(&cfg.db_path)).map_err(|e| format!("open ledger {}: {e}", cfg.db_path))?);
 
     let leverage = cfg.risk.max_leverage.to_u32().unwrap_or(2).clamp(1, 20);
@@ -151,7 +189,18 @@ async fn run() -> Result<(), String> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                if engine.is_halted() && engine.ledger.by_status(&[nexus_engine::ledger::TradeStatus::Sending, nexus_engine::ledger::TradeStatus::Unknown, nexus_engine::ledger::TradeStatus::Filled]).map(|v| v.is_empty()).unwrap_or(true) {
+                if engine.is_halted()
+                    && engine
+                        .ledger
+                        .by_status(&[
+                            nexus_engine::ledger::TradeStatus::Sending,
+                            nexus_engine::ledger::TradeStatus::Unknown,
+                            nexus_engine::ledger::TradeStatus::Filled,
+                            nexus_engine::ledger::TradeStatus::Protected,
+                        ])
+                        .map(|v| v.is_empty())
+                        .unwrap_or(true)
+                {
                     continue;
                 }
                 match engine.reconcile_once().await {
@@ -205,7 +254,22 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
     tracing::info!(addr = %addr, "engine HTTP listening (loopback only)");
-    let app = api::router(engine, secret);
+    let app = api::router(engine, secret, manual_secret);
     axum::serve(listener, app).await.map_err(|e| format!("serve: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_secrets_are_csprng_hex_and_distinct() {
+        let a = generate_secret_hex().unwrap();
+        let b = generate_secret_hex().unwrap();
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
 }

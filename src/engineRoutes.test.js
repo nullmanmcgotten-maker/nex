@@ -34,6 +34,7 @@ function makeClient(overrides = {}) {
     health: async () => ({ status: 'ok', venue: 'binance-perp', halted: false }),
     status: async () => ({ halted: false, venue: 'binance-perp', trades: [], modes: [] }),
     submitSignal: async (sig) => { calls.push(['submit', sig]); return { id: sig.id, status: 'APPROVED' }; },
+    submitManualSignal: async (sig) => { calls.push(['submitManual', sig]); return { id: sig.id, status: 'APPROVED' }; },
     approve: async (id) => { calls.push(['approve', id]); return { id, status: 'APPROVED' }; },
     kill: async (reason) => { calls.push(['kill', reason]); return { halted: true, closed: [] }; },
     getModes: async () => { calls.push(['getModes']); return { modes: [{ source: 'manual', mode: 'auto' }] }; },
@@ -120,7 +121,8 @@ test('POST /signal forwards manual ticket to engine, 400 on bad input, 503 when 
   const ok = await call(routes, { url: '/api/engine/signal', method: 'POST', headers: h, body: { venue: 'binance-perp', symbol: 'ETHUSDT', side: 'LONG', entryType: 'market', stop: 3000 } });
   assert.equal(ok.status, 200);
   assert.equal(ok.json.status, 'APPROVED');
-  const sent = client.calls.find(c => c[0] === 'submit')[1];
+  const sent = client.calls.find(c => c[0] === 'submitManual')[1];
+  assert.equal(client.calls.some(c => c[0] === 'submit'), false, 'manual tickets must use the dedicated manual key path');
   assert.equal(sent.source, 'manual');
   assert.equal(sent.stop, '3000');
   assert.match(sent.id, /^manual:/);
@@ -129,7 +131,7 @@ test('POST /signal forwards manual ticket to engine, 400 on bad input, 503 when 
   assert.equal(bad.status, 400);
   assert.match(bad.json.error, /stop/);
 
-  const off = createEngineRoutes({ client: makeClient({ submitSignal: async () => { throw new EngineUnavailableError('down'); } }) });
+  const off = createEngineRoutes({ client: makeClient({ submitManualSignal: async () => { throw new EngineUnavailableError('down'); } }) });
   const r = await call(off, { url: '/api/engine/signal', method: 'POST', headers: h, body: { venue: 'binance-perp', symbol: 'ETHUSDT', side: 'LONG', entryType: 'market', stop: 3000 } });
   assert.equal(r.status, 503);
   assert.equal(r.json.code, 'engine_offline');

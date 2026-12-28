@@ -2,7 +2,7 @@
 //! shared secret header `X-Nexus-Secret` (compared in constant time).
 
 use crate::executor::{Engine, EngineError, SubmitOutcome};
-use crate::modes::Mode;
+use crate::modes::{classify_source, Mode, SourceKind};
 use crate::reconcile::KillReport;
 use crate::signal::Signal;
 use axum::extract::{Path, State};
@@ -16,11 +16,14 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ApiState {
     pub engine: Arc<Engine>,
+    /// General engine credential: status, kill, modes, approve, non-manual signals.
     pub secret: String,
+    /// Separate credential that only authorizes signals whose source is `manual`.
+    pub manual_secret: String,
 }
 
-pub fn router(engine: Arc<Engine>, secret: String) -> Router {
-    let state = ApiState { engine, secret };
+pub fn router(engine: Arc<Engine>, secret: String, manual_secret: String) -> Router {
+    let state = ApiState { engine, secret, manual_secret };
     Router::new()
         .route("/health", get(health))
         .route("/signals", post(post_signal))
@@ -42,18 +45,41 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
-    if state.secret.is_empty() {
+fn header_matches(headers: &HeaderMap, name: &str, expected: &str) -> bool {
+    if expected.is_empty() {
         return false;
     }
-    match headers.get("x-nexus-secret").and_then(|v| v.to_str().ok()) {
-        Some(got) => ct_eq(got.as_bytes(), state.secret.as_bytes()),
+    match headers.get(name).and_then(|v| v.to_str().ok()) {
+        Some(got) => ct_eq(got.as_bytes(), expected.as_bytes()),
         None => false,
     }
 }
 
+fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
+    header_matches(headers, "x-nexus-secret", &state.secret)
+}
+
+fn authorized_manual(state: &ApiState, headers: &HeaderMap) -> bool {
+    header_matches(headers, "x-nexus-manual-secret", &state.manual_secret)
+}
+
 fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid or missing X-Nexus-Secret" }))).into_response()
+}
+
+fn unauthorized_manual() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid or missing X-Nexus-Manual-Secret" }))).into_response()
+}
+
+/// Signals claiming `source: manual` require the dedicated manual key. The general
+/// engine credential is NOT sufficient, so another service that holds it cannot get
+/// automatic execution by labelling its signal manual.
+fn signal_authorized(state: &ApiState, headers: &HeaderMap, source: &str) -> bool {
+    if classify_source(source) == SourceKind::Manual {
+        authorized_manual(state, headers)
+    } else {
+        authorized(state, headers)
+    }
 }
 
 fn err_response(e: EngineError) -> Response {
@@ -82,7 +108,10 @@ async fn post_signal(
     headers: HeaderMap,
     Json(signal): Json<Signal>,
 ) -> Response {
-    if !authorized(&state, &headers) {
+    if !signal_authorized(&state, &headers, &signal.source) {
+        if classify_source(&signal.source) == SourceKind::Manual {
+            return unauthorized_manual();
+        }
         return unauthorized();
     }
     match state.engine.submit_signal(signal).await {
@@ -183,4 +212,63 @@ pub fn outcome_json(o: &SubmitOutcome) -> serde_json::Value {
 
 pub fn kill_report_ok(r: &KillReport) -> bool {
     r.errors.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EngineConfig;
+    use crate::executor::Engine;
+    use crate::ledger::Ledger;
+    use crate::venue::fake::FakeVenue;
+    use axum::http::HeaderValue;
+
+    fn state() -> ApiState {
+        let mut cfg = EngineConfig::default();
+        cfg.venue = "fake".into();
+        cfg.kill_file = format!("/tmp/nexus-test-kill-api-{}", std::process::id());
+        let _ = std::fs::remove_file(&cfg.kill_file);
+        let engine = Arc::new(Engine::new(
+            Arc::new(Ledger::open_in_memory().unwrap()),
+            Arc::new(FakeVenue::new()),
+            cfg,
+        ));
+        ApiState { engine, secret: "engine-secret".into(), manual_secret: "manual-secret".into() }
+    }
+
+    fn headers(name: &'static str, value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(name, HeaderValue::from_str(value).unwrap());
+        h
+    }
+
+    #[test]
+    fn manual_source_requires_manual_key_not_general_engine_secret() {
+        let st = state();
+        let engine_only = headers("x-nexus-secret", "engine-secret");
+        assert!(!signal_authorized(&st, &engine_only, "manual"));
+        assert!(!signal_authorized(&st, &engine_only, "manual:extra"));
+        assert!(!signal_authorized(&st, &headers("x-nexus-secret", "wrong"), "manual"));
+        assert!(!signal_authorized(&st, &HeaderMap::new(), "manual"));
+        // The manual key alone authorizes manual signals...
+        let manual_only = headers("x-nexus-manual-secret", "manual-secret");
+        assert!(signal_authorized(&st, &manual_only, "manual"));
+        // ...but does not authorize non-manual sources or privileged endpoints.
+        assert!(!signal_authorized(&st, &manual_only, "telegram:-100"));
+        assert!(!authorized(&st, &manual_only));
+        // And the manual key must not work in the engine-secret header.
+        assert!(!signal_authorized(&st, &headers("x-nexus-secret", "manual-secret"), "manual"));
+        // Non-manual signals accept only the engine key.
+        assert!(signal_authorized(&st, &engine_only, "strategy:x"));
+        assert!(!signal_authorized(&st, &manual_only, "strategy:x"));
+    }
+
+    #[test]
+    fn empty_configured_secrets_never_authorize() {
+        let mut st = state();
+        st.secret.clear();
+        st.manual_secret.clear();
+        assert!(!signal_authorized(&st, &headers("x-nexus-secret", ""), "strategy:x"));
+        assert!(!signal_authorized(&st, &headers("x-nexus-manual-secret", ""), "manual"));
+    }
 }

@@ -11,7 +11,7 @@ reconciliation, the kill switch and the Binance/OANDA venue adapters.
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | GET | `/health` | none | `{status, venue, halted}` |
-| POST | `/signals` | `X-Nexus-Secret` | Submit a signal (prices as strings) |
+| POST | `/signals` | `X-Nexus-Secret` (non-manual) or `X-Nexus-Manual-Secret` (`source: "manual"`) | Submit a signal (prices as strings) |
 | POST | `/approve/{id}` | `X-Nexus-Secret` | Approve a signal awaiting approval |
 | GET | `/status` | `X-Nexus-Secret` | Halted flag, open positions, awaiting approval, ledger rows, modes, audit |
 | POST | `/kill` | `X-Nexus-Secret` | Cancel working orders, close positions, halt |
@@ -37,14 +37,41 @@ The engine reads its config from `data/engine/config.json` (override with
 venue per engine process, and the configured venue must match the signal's
 `venue`.
 
-### Shared secret
+### Shared secrets
 
-If `NEXUS_ENGINE_SECRET` is set, it is used. Otherwise the first start
-generates a 32-byte hex secret and stores it in `data/secrets.json` under
-`keys.engineSecret` with mode `0600`; the Node server reads the same file
-(or the same env var). If using both processes with an env var, export the
-same `NEXUS_ENGINE_SECRET` in both environments. The secret is never
-returned to the browser.
+There are two independent credentials, both server-side only:
+
+- `keys.engineSecret` (`NEXUS_ENGINE_SECRET`): status, approvals, kill,
+  modes, and signals from strategies/TA/Telegram.
+- `keys.manualSecret` (`NEXUS_MANUAL_SECRET`): ONLY `source: "manual"`
+  tickets. A request claiming `source: "manual"` is rejected unless it
+  presents `X-Nexus-Manual-Secret`; the general engine key is not enough,
+  so another service holding it cannot get automatic execution by
+  pretending to be a manual order. The manual key does not authorize any
+  other endpoint or non-manual source.
+
+On first start the engine generates any missing secret with the operating
+system CSPRNG (`getrandom`) as 32 random bytes hex and writes both into
+`data/secrets.json` with mode `0600`; the Node server reads the same file
+(or the env vars). If using env vars, export the same values for both
+processes. Secrets are never returned to the browser.
+
+### Reconciliation and safety
+
+- The reconciler skips entries still inside the local `place_entry` call
+  and waits `unknown_grace_ms` before marking a not-yet-visible order as
+  failed, so a real fill is never turned into a stopless position.
+- Limit entries that are unfilled or partly filled are cancelled once the
+  signal expires; partly filled quantity is protected immediately.
+- `FILLED` trades are retried until protected or closed. `PROTECTED` trades
+  are rechecked every pass: a stop or target fill closes the ledger row and
+  cancels the sibling order; a missing protection is replaced or the
+  position is closed.
+- `close()` never cancels protective orders before the closing order
+  succeeds. A failed close (including during a kill) leaves the stop live
+  and is retried by the reconciler while halted.
+- The risk check and entry send for signals/approvals run under one shared
+  lock, so concurrent signals cannot both pass position/exposure limits.
 
 ### Exchange credentials (server-side env only)
 

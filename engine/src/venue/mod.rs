@@ -160,6 +160,12 @@ pub trait Venue: Send + Sync {
     async fn place_entry(&self, order: &Order) -> Result<Fill, VenueError>;
     async fn place_protection(&self, pos: &Position) -> Result<(), VenueError>;
     async fn find_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError>;
+    /// Cancel one working order (or dependent protection order) by client id.
+    /// Idempotent: an order that is already gone or already terminal is not an error.
+    async fn cancel_order(&self, client_id: &str) -> Result<(), VenueError>;
+    /// Close the open position on `symbol`. Adapters must not remove the protective
+    /// orders before the closing order succeeds; cancellation happens after the close
+    /// (or when there is no open position).
     async fn close(&self, symbol: &str) -> Result<(), VenueError>;
     /// Venues whose lookup needs a symbol (Binance) cache it here before sending or reconciling.
     fn remember_symbol(&self, _client_id: &str, _symbol: &str) {}

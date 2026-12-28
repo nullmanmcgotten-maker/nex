@@ -377,6 +377,27 @@ impl BinanceVenue {
             .request("DELETE", "/fapi/v1/algoOpenOrders", vec![("symbol".into(), symbol.into())], true)
             .await;
     }
+
+    async fn cancel_algo_order(&self, symbol: &str, client_id: &str) -> Result<(), VenueError> {
+        let params = vec![
+            ("symbol".into(), symbol.to_string()),
+            ("clientAlgoId".into(), client_id.chars().take(36).collect::<String>()),
+        ];
+        match self.request("DELETE", "/fapi/v1/algoOrder", params, true).await {
+            Ok(_) => Ok(()),
+            Err(VenueError::Rejected(m)) if is_unknown_order(&m) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn is_unknown_order(msg: &str) -> bool {
+    let low = msg.to_lowercase();
+    msg.contains("-2011")
+        || msg.contains("-2013")
+        || low.contains("unknown order")
+        || low.contains("does not exist")
+        || low.contains("not found")
 }
 
 #[async_trait]
@@ -534,8 +555,32 @@ impl Venue for BinanceVenue {
         }
     }
 
+    async fn cancel_order(&self, client_id: &str) -> Result<(), VenueError> {
+        let symbol = match self.symbols_by_client.lock().unwrap().get(client_id).cloned() {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        if client_id.ends_with("-s") || client_id.ends_with("-t") {
+            return self.cancel_algo_order(&symbol, client_id).await;
+        }
+        let params = vec![
+            ("symbol".into(), symbol.clone()),
+            ("origClientOrderId".into(), client_id.to_string()),
+        ];
+        match self.request("DELETE", "/fapi/v1/order", params, true).await {
+            Ok(_) => Ok(()),
+            Err(VenueError::Rejected(m)) if is_unknown_order(&m) => {
+                // Might be a conditional/algo order even without the suffix.
+                self.cancel_algo_order(&symbol, client_id).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn close(&self, symbol: &str) -> Result<(), VenueError> {
-        self.cancel_symbol_orders(symbol).await;
+        // Safety: NEVER cancel the protective orders before the position is closed.
+        // If the closing order fails, the stop/target stay live on the exchange and the
+        // engine retries the close on the next reconciler pass.
         let pr = self
             .request("GET", "/fapi/v2/positionRisk", vec![("symbol".into(), symbol.to_string())], true)
             .await?;
@@ -546,6 +591,8 @@ impl Venue for BinanceVenue {
             amt += a;
         }
         if amt == Decimal::ZERO {
+            // No position left: clean up any dangling orders and report success.
+            self.cancel_symbol_orders(symbol).await;
             return Ok(());
         }
         let side = if amt > Decimal::ZERO { "SELL" } else { "BUY" };
@@ -560,6 +607,8 @@ impl Venue for BinanceVenue {
             ("newOrderRespType".into(), "RESULT".into()),
         ];
         self.request("POST", "/fapi/v1/order", params, true).await?;
+        // Position closed: now remove the surviving conditional orders for this symbol.
+        self.cancel_symbol_orders(symbol).await;
         Ok(())
     }
 }

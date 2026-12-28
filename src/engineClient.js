@@ -3,9 +3,12 @@
  * engineClient.js — Node-side HTTP client for the Rust trading engine.
  *
  * The engine binds 127.0.0.1 only and requires the shared secret header
- * `X-Nexus-Secret` on every endpoint except /health. The secret is read from
- * NEXUS_ENGINE_SECRET or data/secrets.json -> keys.engineSecret (the engine
- * creates that file with mode 0600 on first start). It is NEVER logged,
+ * `X-Nexus-Secret` on every endpoint except /health. Signals whose source is
+ * `manual` need the separate `X-Nexus-Manual-Secret` instead, so the general
+ * engine secret cannot claim to be a manual order and bypass approvals.
+ * Secrets are read from NEXUS_ENGINE_SECRET / NEXUS_MANUAL_SECRET or
+ * data/secrets.json -> keys.engineSecret / keys.manualSecret (the engine
+ * creates that file with mode 0600 on first start). They are NEVER logged,
  * returned to the browser, or embedded in an error message.
  *
  * Base URL: NEXUS_ENGINE_URL (default http://127.0.0.1:8787), loopback only.
@@ -53,10 +56,10 @@ function normalizeBaseUrl(raw) {
   return `${u.protocol}//${u.host}${prefix}`;
 }
 
-function readVaultSecret(secretPath) {
+function readVaultSecret(secretPath, key = 'engineSecret') {
   try {
     const root = JSON.parse(fs.readFileSync(secretPath, 'utf8'));
-    const s = root && root.keys && root.keys.engineSecret;
+    const s = root && root.keys && root.keys[key];
     return typeof s === 'string' && s.trim() ? s.trim() : '';
   } catch (_) {
     return '';
@@ -75,20 +78,30 @@ function createEngineClient(opts = {}) {
     if (typeof opts.secret === 'string' && opts.secret.trim()) return opts.secret.trim();
     const fromEnv = env.NEXUS_ENGINE_SECRET;
     if (typeof fromEnv === 'string' && fromEnv.trim()) return fromEnv.trim();
-    return readVaultSecret(secretPath);
+    return readVaultSecret(secretPath, 'engineSecret');
   }
 
-  async function request(method, urlPath, body, { auth = true, timeoutMs = defaultTimeoutMs } = {}) {
+  function getManualSecret() {
+    if (typeof opts.manualSecret === 'string' && opts.manualSecret.trim()) return opts.manualSecret.trim();
+    const fromEnv = env.NEXUS_MANUAL_SECRET;
+    if (typeof fromEnv === 'string' && fromEnv.trim()) return fromEnv.trim();
+    return readVaultSecret(secretPath, 'manualSecret');
+  }
+
+  async function request(method, urlPath, body, { auth = 'engine', timeoutMs = defaultTimeoutMs } = {}) {
     if (typeof fetchImpl !== 'function') throw new EngineUnavailableError('No fetch implementation available in this Node runtime');
     const headers = { Accept: 'application/json' };
     if (auth) {
-      const secret = getSecret();
+      const manual = auth === 'manual';
+      const secret = manual ? getManualSecret() : getSecret();
       if (!secret) {
         throw new EngineNotConfiguredError(
-          'Engine shared secret not found. Start the Rust engine once (it writes data/secrets.json keys.engineSecret) or set NEXUS_ENGINE_SECRET.'
+          manual
+            ? 'Manual execution key not found. Start the Rust engine once (it writes data/secrets.json keys.manualSecret) or set NEXUS_MANUAL_SECRET.'
+            : 'Engine shared secret not found. Start the Rust engine once (it writes data/secrets.json keys.engineSecret) or set NEXUS_ENGINE_SECRET.'
         );
       }
-      headers['X-Nexus-Secret'] = secret;
+      headers[manual ? 'X-Nexus-Manual-Secret' : 'X-Nexus-Secret'] = secret;
     }
     const init = { method, headers };
     if (body !== undefined) {
@@ -124,10 +137,13 @@ function createEngineClient(opts = {}) {
     dataDir,
     secretPath,
     getSecret,
+    getManualSecret,
     isConfigured() { return !!getSecret(); },
+    isManualConfigured() { return !!getManualSecret(); },
     health() { return request('GET', '/health', undefined, { auth: false }); },
     status() { return request('GET', '/status'); },
     submitSignal(signal) { return request('POST', '/signals', signal); },
+    submitManualSignal(signal) { return request('POST', '/signals', signal, { auth: 'manual' }); },
     approve(id) { return request('POST', `/approve/${encodeURIComponent(String(id))}`); },
     kill(reason) { return request('POST', '/kill', reason ? { reason: String(reason) } : {}); },
     getModes() { return request('GET', '/modes'); },

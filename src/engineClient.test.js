@@ -8,9 +8,14 @@ const {
   createEngineClient, normalizeBaseUrl, EngineUnavailableError, EngineNotConfiguredError, EngineHttpError,
 } = require('./engineClient');
 
-function vaultDir(secret) {
+function vaultDir(secret, manualSecret) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engclient-'));
-  if (secret !== undefined) fs.writeFileSync(path.join(dir, 'secrets.json'), JSON.stringify({ version: 1, keys: { engineSecret: secret } }));
+  if (secret !== undefined || manualSecret !== undefined) {
+    const keys = {};
+    if (secret !== undefined) keys.engineSecret = secret;
+    if (manualSecret !== undefined) keys.manualSecret = manualSecret;
+    fs.writeFileSync(path.join(dir, 'secrets.json'), JSON.stringify({ version: 1, keys }));
+  }
   return dir;
 }
 
@@ -78,11 +83,12 @@ test('unreachable engine or timeout becomes EngineUnavailableError', async () =>
 test('endpoint helpers build the right method, path, and body', async () => {
   const seen = [];
   const fetchImpl = async (url, init) => {
-    seen.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : undefined, secret: init.headers['X-Nexus-Secret'] });
+    seen.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : undefined, secret: init.headers['X-Nexus-Secret'], manualSecret: init.headers['X-Nexus-Manual-Secret'] });
     return { ok: true, status: 200, text: async () => '{}' };
   };
-  const c = createEngineClient({ env: { NEXUS_ENGINE_SECRET: 'sec' }, baseUrl: 'http://127.0.0.1:8787', fetchImpl });
-  await c.submitSignal({ id: 's1', source: 'manual', venue: 'binance-perp', symbol: 'BTCUSDT', side: 'LONG', entry: { type: 'market' }, stop: '1', created_at: 1, expires_at: 2 });
+  const c = createEngineClient({ env: { NEXUS_ENGINE_SECRET: 'sec', NEXUS_MANUAL_SECRET: 'man' }, baseUrl: 'http://127.0.0.1:8787', fetchImpl });
+  await c.submitSignal({ id: 's1', source: 'strategy:x', venue: 'binance-perp', symbol: 'BTCUSDT', side: 'LONG', entry: { type: 'market' }, stop: '1', created_at: 1, expires_at: 2 });
+  await c.submitManualSignal({ id: 'm1', source: 'manual', venue: 'binance-perp', symbol: 'BTCUSDT', side: 'LONG', entry: { type: 'market' }, stop: '1', created_at: 1, expires_at: 2 });
   await c.approve('manual:abc/def');
   await c.kill('stop now');
   await c.setMode('telegram:*', 'shadow', 'operator');
@@ -90,7 +96,39 @@ test('endpoint helpers build the right method, path, and body', async () => {
   assert.equal(seen[0].url, 'http://127.0.0.1:8787/signals');
   assert.equal(seen[0].body.id, 's1');
   assert.equal(seen[0].secret, 'sec');
-  assert.equal(seen[1].url, 'http://127.0.0.1:8787/approve/manual%3Aabc%2Fdef');
-  assert.deepEqual(seen[2].body, { reason: 'stop now' });
-  assert.deepEqual(seen[3].body, { source: 'telegram:*', mode: 'shadow', reason: 'operator' });
+  assert.equal(seen[1].body.id, 'm1');
+  assert.equal(seen[1].secret, undefined, 'manual call must not send the general engine key');
+  assert.equal(seen[1].manualSecret, 'man');
+  assert.equal(seen[2].url, 'http://127.0.0.1:8787/approve/manual%3Aabc%2Fdef');
+  assert.deepEqual(seen[3].body, { reason: 'stop now' });
+  assert.deepEqual(seen[4].body, { source: 'telegram:*', mode: 'shadow', reason: 'operator' });
+});
+
+test('manual orders use the separate manual key from env or vault, never the engine key', async () => {
+  const dir = vaultDir('eng-vault', 'man-vault');
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url, headers: init.headers });
+    return { ok: true, status: 200, text: async () => '{}' };
+  };
+  const c = createEngineClient({ env: { NEXUS_DATA: dir }, dataDir: dir, fetchImpl });
+  assert.equal(c.getSecret(), 'eng-vault');
+  assert.equal(c.getManualSecret(), 'man-vault');
+  await c.submitManualSignal({ id: 'manual:1', source: 'manual', venue: 'binance-perp', symbol: 'BTCUSDT', side: 'LONG', entry: { type: 'market' }, stop: '1', created_at: 1, expires_at: 2 });
+  assert.equal(seen[0].headers['X-Nexus-Manual-Secret'], 'man-vault');
+  assert.equal(seen[0].headers['X-Nexus-Secret'], undefined);
+  // Env overrides vault for the manual key too.
+  const c2 = createEngineClient({ env: { NEXUS_DATA: dir, NEXUS_MANUAL_SECRET: 'man-env' }, dataDir: dir, fetchImpl });
+  assert.equal(c2.getManualSecret(), 'man-env');
+  // Missing manual key fails before any network call, with a helpful error that never leaks a secret.
+  let called = 0;
+  const c3 = createEngineClient({ env: {}, dataDir: vaultDir('eng-only'), fetchImpl: async () => { called++; throw new Error('no'); } });
+  assert.equal(c3.isManualConfigured(), false);
+  await assert.rejects(() => c3.submitManualSignal({ id: 'manual:2', source: 'manual' }), (e) => {
+    assert.ok(e instanceof EngineNotConfiguredError);
+    assert.equal(e.code, 'engine_not_configured');
+    assert.match(e.message, /manualSecret|NEXUS_MANUAL_SECRET/);
+    return true;
+  });
+  assert.equal(called, 0);
 });

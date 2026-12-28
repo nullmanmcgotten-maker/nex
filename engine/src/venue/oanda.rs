@@ -103,6 +103,7 @@ pub fn protection_payload(pos: &Position) -> Value {
 pub fn map_order_state(state: &str) -> VenueOrderStatus {
     match state.to_ascii_uppercase().as_str() {
         "PENDING" | "TRIGGERED" => VenueOrderStatus::New,
+        "PARTIALLY_FILLED" => VenueOrderStatus::PartiallyFilled,
         "FILLED" => VenueOrderStatus::Filled,
         "CANCELLED" | "CANCELED" => VenueOrderStatus::Canceled,
         "REJECTED" => VenueOrderStatus::Rejected,
@@ -272,6 +273,75 @@ impl OandaVenue {
         self.fx_cache.lock().unwrap().insert(key, (rate, now_ms()));
         Ok(rate)
     }
+
+    /// Dependent stop/target orders live inside the trade; look them up via the trade's
+    /// client id (`@{base}`) and map them to the venue-neutral order shape.
+    async fn find_dependent_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError> {
+        let base = client_id.trim_end_matches("-s").trim_end_matches("-t");
+        let is_stop = client_id.ends_with("-s");
+        let path = format!("/v3/accounts/{{acct}}/trades/%40{base}");
+        match self.request("GET", &path, &[], None).await {
+            Ok(res) => {
+                let Some(trade) = res.get("trade").filter(|v| !v.is_null()) else { return Ok(None) };
+                let key = if is_stop { "stopLossOrder" } else { "takeProfitOrder" };
+                let child = trade.get(key).filter(|v| !v.is_null());
+                if let Some(o) = child {
+                    let state = o.get("state").and_then(|x| x.as_str()).unwrap_or("PENDING");
+                    let status = map_order_state(state);
+                    let units = o
+                        .get("units")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| parse_decimal(s).ok())
+                        .map(|d| d.abs())
+                        .unwrap_or(Decimal::ZERO);
+                    let avg_price = o
+                        .get("price")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| parse_decimal(s).ok())
+                        .unwrap_or(Decimal::ZERO);
+                    let filled_qty = if matches!(status, VenueOrderStatus::Filled | VenueOrderStatus::PartiallyFilled) {
+                        units
+                    } else {
+                        Decimal::ZERO
+                    };
+                    return Ok(Some(VenueOrder { client_id: client_id.to_string(), status, filled_qty, avg_price }));
+                }
+                // Trade is already closed and the dependent order was removed after filling.
+                let trade_state = trade.get("state").and_then(|x| x.as_str()).unwrap_or("OPEN");
+                if trade_state.eq_ignore_ascii_case("CLOSED") {
+                    let units = trade
+                        .get("initialUnits")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| parse_decimal(s).ok())
+                        .map(|d| d.abs())
+                        .unwrap_or(Decimal::ZERO);
+                    let avg_price = trade
+                        .get("averageClosePrice")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| parse_decimal(s).ok())
+                        .unwrap_or(Decimal::ZERO);
+                    return Ok(Some(VenueOrder {
+                        client_id: client_id.to_string(),
+                        status: VenueOrderStatus::Filled,
+                        filled_qty: units,
+                        avg_price,
+                    }));
+                }
+                Ok(None)
+            }
+            Err(VenueError::Rejected(m)) if oanda_not_found(&m) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn oanda_not_found(msg: &str) -> bool {
+    let low = msg.to_lowercase();
+    msg.contains("404")
+        || msg.contains("ORDER_DOES_NOT_EXIST")
+        || low.contains("not found")
+        || low.contains("does not exist")
+        || low.contains("closed trade")
 }
 
 #[async_trait]
@@ -451,6 +521,9 @@ impl Venue for OandaVenue {
     }
 
     async fn find_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError> {
+        if client_id.ends_with("-s") || client_id.ends_with("-t") {
+            return self.find_dependent_order(client_id).await;
+        }
         let path = format!("/v3/accounts/{{acct}}/orders/%40{client_id}");
         match self.request("GET", &path, &[], None).await {
             Ok(res) => {
@@ -466,20 +539,54 @@ impl Venue for OandaVenue {
                     .and_then(|s| parse_decimal(s).ok())
                     .unwrap_or(Decimal::ZERO)
                     .abs();
-                let filled_qty = if status == VenueOrderStatus::Filled { units } else { Decimal::ZERO };
+                let filled_field = o
+                    .get("filledQty")
+                    .or_else(|| o.get("executedQty"))
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| parse_decimal(s).ok())
+                    .map(|d| d.abs());
+                let filled_qty = if let Some(f) = filled_field {
+                    f
+                } else if matches!(status, VenueOrderStatus::Filled | VenueOrderStatus::PartiallyFilled) {
+                    units
+                } else {
+                    Decimal::ZERO
+                };
                 let avg_price = o
-                    .get("price")
+                    .get("avgFillPrice")
+                    .or_else(|| o.get("averagePrice"))
+                    .or_else(|| o.get("price"))
                     .and_then(|x| x.as_str())
                     .and_then(|s| parse_decimal(s).ok())
                     .unwrap_or(Decimal::ZERO);
                 Ok(Some(VenueOrder { client_id: client_id.to_string(), status, filled_qty, avg_price }))
             }
-            Err(VenueError::Rejected(m))
-                if m.contains("404") || m.contains("ORDER_DOES_NOT_EXIST") || m.to_lowercase().contains("not found") =>
-            {
-                Ok(None)
-            }
+            Err(VenueError::Rejected(m)) if oanda_not_found(&m) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    async fn cancel_order(&self, client_id: &str) -> Result<(), VenueError> {
+        if client_id.ends_with("-s") || client_id.ends_with("-t") {
+            let base = client_id.trim_end_matches("-s").trim_end_matches("-t");
+            let path = format!("/v3/accounts/{{acct}}/trades/%40{base}/orders");
+            let body = if client_id.ends_with("-s") {
+                json!({ "stopLoss": null })
+            } else {
+                json!({ "takeProfit": null })
+            };
+            match self.request("PUT", &path, &[], Some(body)).await {
+                Ok(_) => Ok(()),
+                Err(VenueError::Rejected(m)) if oanda_not_found(&m) => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            let path = format!("/v3/accounts/{{acct}}/orders/%40{client_id}/cancel");
+            match self.request("PUT", &path, &[], None).await {
+                Ok(_) => Ok(()),
+                Err(VenueError::Rejected(m)) if oanda_not_found(&m) => Ok(()),
+                Err(e) => Err(e),
+            }
         }
     }
 

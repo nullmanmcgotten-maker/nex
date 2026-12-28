@@ -1,8 +1,9 @@
 'use strict';
 /**
  * engineRoutes.js — loopback-only HTTP proxy between the browser and the Rust
- * engine. The shared engine secret never leaves the server: the browser talks
- * to these routes, the server talks to 127.0.0.1:8787 with X-Nexus-Secret.
+ * engine. The shared secrets never leave the server: the browser talks to
+ * these routes, the server talks to 127.0.0.1:8787 with X-Nexus-Secret, and
+ * manual tickets use the dedicated X-Nexus-Manual-Secret key.
  *
  * Security mirrors lab/api.js: socket peer must be loopback, no proxy headers,
  * Host must be localhost/127.0.0.1/[::1], cross-site Origins rejected, and
@@ -167,7 +168,7 @@ function errorResponse(res, e) {
   if (code === 'engine_http') {
     const st = Number(e.status) || 502;
     if (st === 401 || st === 403) {
-      return send(res, 502, { error: 'engine rejected the shared secret — check NEXUS_ENGINE_SECRET / data/secrets.json keys.engineSecret', code: 'engine_auth', online: true });
+      return send(res, 502, { error: 'engine rejected the credentials — check NEXUS_ENGINE_SECRET / NEXUS_MANUAL_SECRET or data/secrets.json keys.engineSecret / keys.manualSecret', code: 'engine_auth', online: true });
     }
     if (st === 404) return send(res, 404, { error: msg, code: 'engine_not_found', online: true });
     if (st === 409) return send(res, 409, { error: msg, code: 'engine_conflict', online: true });
@@ -214,7 +215,7 @@ function createEngineRoutes({ client } = {}) {
         const body = await readBody(req);
         const built = buildManualSignal(body, { now: Date.now() });
         if (built.error) return send(res, 400, { error: built.error });
-        const out = await client.submitSignal(built.signal);
+        const out = await client.submitManualSignal(built.signal);
         return send(res, 200, out || { ok: true });
       }
 

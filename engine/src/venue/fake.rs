@@ -16,6 +16,8 @@ pub enum EntryMode {
     Timeout { fills: bool },
     /// Transport error; if `fills` is true the order actually filled on the exchange.
     Network { fills: bool },
+    /// Limit order rests unfilled on the book (status NEW, zero executed).
+    Resting,
     Reject(String),
 }
 
@@ -36,6 +38,9 @@ pub struct FakeInner {
     pub close_calls: usize,
     pub account_error: Option<String>,
     pub rules_error: Option<String>,
+    pub cancelled: Vec<String>,
+    pub entry_delay_ms: u64,
+    pub protection_symbols: HashMap<String, String>,
 }
 
 pub struct FakeVenue {
@@ -80,6 +85,9 @@ impl FakeVenue {
                 close_calls: 0,
                 account_error: None,
                 rules_error: None,
+                cancelled: Vec::new(),
+                entry_delay_ms: 0,
+                protection_symbols: HashMap::new(),
             }),
         }
     }
@@ -92,6 +100,22 @@ impl FakeVenue {
     }
     pub fn set_close_error(&self, err: Option<String>) {
         self.inner.lock().unwrap().close_error = err;
+    }
+    pub fn set_entry_delay_ms(&self, ms: u64) {
+        self.inner.lock().unwrap().entry_delay_ms = ms;
+    }
+    pub fn set_order_status(&self, client_id: &str, status: VenueOrderStatus, filled_qty: Decimal, avg_price: Decimal) {
+        let mut g = self.inner.lock().unwrap();
+        g.orders.insert(
+            client_id.to_string(),
+            VenueOrder { client_id: client_id.to_string(), status, filled_qty, avg_price },
+        );
+    }
+    pub fn remove_positions(&self, symbol: &str) {
+        self.inner.lock().unwrap().positions.retain(|p| p.symbol != symbol);
+    }
+    pub fn cancelled(&self) -> Vec<String> {
+        self.inner.lock().unwrap().cancelled.clone()
     }
     pub fn set_rules(&self, f: impl FnOnce(&mut Rules)) {
         f(&mut self.inner.lock().unwrap().rules);
@@ -188,6 +212,10 @@ impl Venue for FakeVenue {
     }
 
     async fn place_entry(&self, order: &Order) -> Result<Fill, VenueError> {
+        let delay = self.inner.lock().unwrap().entry_delay_ms;
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         let mut g = self.inner.lock().unwrap();
         g.entry_orders.push(order.clone());
         let mode = g.entry_mode.clone();
@@ -254,6 +282,18 @@ impl Venue for FakeVenue {
                 }
                 Err(VenueError::Network("fake network reset".into()))
             }
+            EntryMode::Resting => {
+                g.orders.insert(
+                    order.client_id.clone(),
+                    VenueOrder {
+                        client_id: order.client_id.clone(),
+                        status: VenueOrderStatus::New,
+                        filled_qty: Decimal::ZERO,
+                        avg_price: Decimal::ZERO,
+                    },
+                );
+                Ok(Fill { filled_qty: Decimal::ZERO, avg_price: Decimal::ZERO, status: VenueOrderStatus::New })
+            }
             EntryMode::Reject(msg) => {
                 g.orders.insert(
                     order.client_id.clone(),
@@ -277,6 +317,8 @@ impl Venue for FakeVenue {
             return Err(VenueError::ProtectionFailed(e.clone()));
         }
         g.protections.push(pos.clone());
+        g.protection_symbols.insert(format!("{}-s", pos.client_id_base), pos.symbol.clone());
+        g.protection_symbols.insert(format!("{}-t", pos.client_id_base), pos.symbol.clone());
         g.orders.insert(
             format!("{}-s", pos.client_id_base),
             VenueOrder {
@@ -304,14 +346,41 @@ impl Venue for FakeVenue {
         Ok(self.inner.lock().unwrap().orders.get(client_id).cloned())
     }
 
+    async fn cancel_order(&self, client_id: &str) -> Result<(), VenueError> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(o) = g.orders.get_mut(client_id) {
+            if !matches!(o.status, VenueOrderStatus::Filled | VenueOrderStatus::Canceled | VenueOrderStatus::Rejected | VenueOrderStatus::Expired) {
+                o.status = VenueOrderStatus::Canceled;
+                g.cancelled.push(client_id.to_string());
+            }
+        }
+        Ok(())
+    }
+
     async fn close(&self, symbol: &str) -> Result<(), VenueError> {
         let mut g = self.inner.lock().unwrap();
         g.close_calls += 1;
         if let Some(e) = &g.close_error {
+            // Failed close leaves the position AND its protective orders untouched.
             return Err(VenueError::Rejected(e.clone()));
         }
         g.closed.push(symbol.to_string());
         g.positions.retain(|p| p.symbol != symbol);
+        // A successful close cancels the now-orphaned protection orders.
+        let ids: Vec<String> = g
+            .protection_symbols
+            .iter()
+            .filter(|(_, sym)| sym.as_str() == symbol)
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        for cid in ids {
+            if let Some(o) = g.orders.get_mut(&cid) {
+                if !matches!(o.status, VenueOrderStatus::Filled | VenueOrderStatus::Canceled | VenueOrderStatus::Rejected | VenueOrderStatus::Expired) {
+                    o.status = VenueOrderStatus::Canceled;
+                    g.cancelled.push(cid);
+                }
+            }
+        }
         Ok(())
     }
 }
