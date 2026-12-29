@@ -47,7 +47,9 @@ operator `POST /approve/{id}`, which re-runs the risk gate and then sends.
    protects fills, re-checks protected stops/targets, cancels siblings on a
    fill, and retries failed closes while halted. The risk watcher
    (`risk_interval_ms`, default 5 s) trips the kill switch on daily-loss or
-   drawdown breach and auto-demotes modes on breaches.
+   drawdown breach and auto-demotes modes on breaches. Non-positive equity
+   snapshots and malformed account responses are treated as account errors
+   (ignored), not as a -100% loss.
 
 **When does auto trading actually start?** Only after an operator promotes a
 source via the dashboard (**Trade Signals → ⚙ Execution Engine → Modes**),

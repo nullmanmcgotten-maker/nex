@@ -108,6 +108,22 @@ fn ticks_zero(v: Decimal) -> bool {
     v <= Decimal::ZERO
 }
 
+/// Equity from `/fapi/v2/account`. `totalWalletBalance` is required: a missing or
+/// malformed field is an API error, never a zero-balance account.
+fn parse_account_equity(acct: &Value) -> Result<Decimal, VenueError> {
+    let wallet = acct
+        .get("totalWalletBalance")
+        .and_then(|x| x.as_str())
+        .and_then(|s| parse_decimal(s).ok())
+        .ok_or_else(|| VenueError::Other("/fapi/v2/account: missing or invalid totalWalletBalance".into()))?;
+    let unrealized = acct
+        .get("totalUnrealizedProfit")
+        .and_then(|x| x.as_str())
+        .and_then(|s| parse_decimal(s).ok())
+        .unwrap_or(Decimal::ZERO);
+    Ok(wallet + unrealized)
+}
+
 /// Params for a regular entry order (`POST /fapi/v1/order`).
 pub fn entry_order_params(order: &Order, tick: Decimal) -> Result<Vec<(String, String)>, String> {
     let side = match order.side {
@@ -315,8 +331,9 @@ impl BinanceVenue {
         })?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let parsed: Option<Value> = serde_json::from_str(&text).ok();
         if !status.is_success() {
+            let json = parsed.as_ref().unwrap_or(&Value::Null);
             let code = json.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
             let msg = json.get("msg").and_then(|m| m.as_str()).unwrap_or(&text.chars().take(200).collect::<String>()).to_string();
             let detail = format!("HTTP {} ({}) {}", status.as_u16(), code, msg);
@@ -326,7 +343,16 @@ impl BinanceVenue {
             }
             return Err(VenueError::Rejected(detail));
         }
-        Ok(json)
+        match parsed {
+            Some(v) => Ok(v),
+            // A 2xx HTML/proxy/maintenance page must never look like an empty JSON object:
+            // downstream parsers defaulting missing fields to zero would see equity = 0.
+            None => Err(VenueError::Other(format!(
+                "{path}: HTTP {} non-JSON response ({} bytes)",
+                status.as_u16(),
+                text.len()
+            ))),
+        }
     }
 
     async fn load_exchange_info(&self) -> Result<(), VenueError> {
@@ -443,10 +469,7 @@ impl Venue for BinanceVenue {
 
     async fn account(&self) -> Result<AccountSnapshot, VenueError> {
         let acct = self.request("GET", "/fapi/v2/account", vec![], true).await?;
-        let parse = |k: &str| -> Decimal {
-            acct.get(k).and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO)
-        };
-        let equity = parse("totalWalletBalance") + parse("totalUnrealizedProfit");
+        let equity = parse_account_equity(&acct)?;
         let pr = self.request("GET", "/fapi/v2/positionRisk", vec![], true).await?;
         let mut positions = Vec::new();
         let mut exposure = Decimal::ZERO;
@@ -697,6 +720,16 @@ mod tests {
         let mut v2 = v.clone();
         v2["status"] = Value::String("BREAK".into());
         assert!(!parse_exchange_symbol(&v2).unwrap().tradable);
+    }
+
+    #[test]
+    fn account_equity_rejects_missing_or_invalid_wallet_balance() {
+        let ok: Value = serde_json::from_str(r#"{"totalWalletBalance":"5000.00000000","totalUnrealizedProfit":"-12.5"}"#).unwrap();
+        assert_eq!(parse_account_equity(&ok).unwrap(), Decimal::from_str("4987.5").unwrap());
+        // Missing or malformed wallet balance is an error, never equity 0.
+        assert!(parse_account_equity(&serde_json::json!({})).is_err());
+        assert!(parse_account_equity(&serde_json::json!({"totalWalletBalance": null})).is_err());
+        assert!(parse_account_equity(&serde_json::json!({"totalWalletBalance": "not-a-number"})).is_err());
     }
 
     #[test]

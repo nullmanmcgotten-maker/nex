@@ -98,8 +98,10 @@ scheduler). Verify in `engine/src/modes.rs` if you want to automate promotion.
   re-checks `PROTECTED` trades and closes/cancels when a stop or target
   fills or a protective order goes missing; retries closes while halted.
 - The risk watcher (default 5 s) checks daily loss/drawdown, trips the kill
-  switch on a breach, and demotes modes. `POST /kill` cancels working
-  orders, closes open positions and writes the KILL file.
+  switch on a breach, and demotes modes. Non-positive or unparseable equity
+  snapshots are ignored as account errors, not treated as a -100% loss.
+  `POST /kill` cancels working orders, closes open positions and writes the
+  KILL file.
 - Exchange adapters are `engine/src/venue/binance.rs` (perps; conditional
   orders use `/fapi/v1/algoOrder`) and `engine/src/venue/oanda.rs` (forex).
   `venue: "fake"` is an offline simulator used by tests and smoke runs.

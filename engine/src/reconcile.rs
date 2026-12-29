@@ -562,23 +562,34 @@ impl Engine {
             Ok(s) => s,
             Err(e) => return Ok(Some(format!("risk watcher: account unavailable: {e}"))),
         };
+        // A zero/negative equity snapshot (bad parse, empty response, account reset) is
+        // not a -100% wipeout. Ignore it without touching day-start/peak or the kill switch.
+        if snap.equity <= Decimal::ZERO {
+            return Ok(Some(format!(
+                "risk watcher: ignoring non-positive equity snapshot ({} {})",
+                snap.equity, snap.account_currency
+            )));
+        }
         let now = now_ms();
         let day = now / 86_400_000;
         let day_key = format!("day_start_equity:{day}");
-        let start = match self.ledger.meta_get(&day_key)? {
-            Some(v) => parse_decimal(&v).unwrap_or(snap.equity),
-            None => {
-                self.ledger.meta_set(&day_key, &snap.equity.normalize().to_string())?;
-                snap.equity
+        let baseline = |key: &str| -> Result<Decimal, EngineError> {
+            match self.ledger.meta_get(key)? {
+                Some(v) => match parse_decimal(&v) {
+                    Ok(d) if d > Decimal::ZERO => Ok(d),
+                    _ => {
+                        self.ledger.meta_set(key, &snap.equity.normalize().to_string())?;
+                        Ok(snap.equity)
+                    }
+                },
+                None => {
+                    self.ledger.meta_set(key, &snap.equity.normalize().to_string())?;
+                    Ok(snap.equity)
+                }
             }
         };
-        let peak = match self.ledger.meta_get("peak_equity")? {
-            Some(v) => parse_decimal(&v).unwrap_or(snap.equity),
-            None => {
-                self.ledger.meta_set("peak_equity", &snap.equity.normalize().to_string())?;
-                snap.equity
-            }
-        };
+        let start = baseline(&day_key)?;
+        let peak = baseline("peak_equity")?;
         if snap.equity > peak {
             self.ledger.meta_set("peak_equity", &snap.equity.normalize().to_string())?;
         }
@@ -694,6 +705,32 @@ mod tests {
         assert!(r.unwrap().contains("daily loss"));
         assert!(e.is_halted());
         assert!(std::path::Path::new(&e.config.kill_file).exists());
+        let _ = std::fs::remove_file(&e.config.kill_file);
+    }
+
+    #[tokio::test]
+    async fn risk_watcher_ignores_zero_equity_snapshot() {
+        let v = Arc::new(FakeVenue::new());
+        let mut cfg = EngineConfig::default();
+        cfg.venue = "binance-perp".into();
+        cfg.kill_file = unique_kill("rwzero");
+        let mut risk = RiskConfig::default();
+        risk.max_daily_loss_pct = dec("3");
+        cfg.risk = risk;
+        let _ = std::fs::remove_file(&cfg.kill_file);
+        let e = Engine::new(Arc::new(Ledger::open_in_memory().unwrap()), v.clone(), cfg);
+        assert_eq!(e.risk_watch_once().await.unwrap(), None); // start/peak = 1000
+        v.set_equity(dec("0"));
+        let r = e.risk_watch_once().await.unwrap();
+        assert!(r.unwrap().contains("non-positive equity"));
+        assert!(!e.is_halted(), "zero equity snapshot must not trip the kill switch");
+        assert!(!std::path::Path::new(&e.config.kill_file).exists());
+        assert_eq!(e.ledger.meta_get("peak_equity").unwrap().as_deref(), Some("1000"));
+        // A real loss after the ignored snapshot still kills normally.
+        v.set_equity(dec("900"));
+        let r = e.risk_watch_once().await.unwrap();
+        assert!(r.unwrap().contains("daily loss"));
+        assert!(e.is_halted());
         let _ = std::fs::remove_file(&e.config.kill_file);
     }
 
