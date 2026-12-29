@@ -43,6 +43,11 @@ impl Engine {
             let unprotected = self.ledger.by_status(&[TradeStatus::Filled])?;
             for trade in unprotected {
                 report.checked += 1;
+                // The send path is still protecting this trade; do not place a second stop.
+                if self.is_in_flight(&trade.id) {
+                    report.still_open += 1;
+                    continue;
+                }
                 match self.protect(&trade.id).await {
                     Ok(after) => match after.status {
                         TradeStatus::Protected => report.protected += 1,

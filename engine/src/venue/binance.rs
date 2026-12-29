@@ -254,6 +254,21 @@ pub fn parse_algo_order_json(v: &Value, client_id: &str) -> Option<VenueOrder> {
     Some(VenueOrder { client_id: client_id.to_string(), status, filled_qty: executed, avg_price: avg })
 }
 
+/// Exchange order id created by a triggered algo order, if there is one.
+fn triggered_order_id(v: &Value) -> Option<String> {
+    let status = v.get("algoStatus")?.as_str()?.to_ascii_uppercase();
+    if status != "TRIGGERED" && status != "FINISHED" {
+        return None;
+    }
+    let id = v.get("actualOrderId")?;
+    let id = id.as_str().map(str::to_string).or_else(|| id.as_u64().map(|n| n.to_string()))?;
+    if id.is_empty() || id == "0" {
+        None
+    } else {
+        Some(id)
+    }
+}
+
 pub struct BinanceVenue {
     api_key: String,
     api_secret: String,
@@ -389,7 +404,18 @@ impl BinanceVenue {
             .request("GET", "/fapi/v1/algoOrder", vec![("clientAlgoId".into(), client_id.to_string())], true)
             .await
         {
-            Ok(json) => Ok(parse_algo_order_json(&json, client_id)),
+            Ok(json) => {
+                // The algo record has no fill quantity. Once triggered, read the real order.
+                let parsed = parse_algo_order_json(&json, client_id);
+                match (triggered_order_id(&json), json.get("symbol").and_then(|x| x.as_str())) {
+                    (Some(order_id), Some(symbol)) => {
+                        let params = vec![("symbol".into(), symbol.to_string()), ("orderId".into(), order_id)];
+                        let order = self.request("GET", "/fapi/v1/order", params, true).await?;
+                        Ok(parse_order_json(&order, client_id).or(parsed))
+                    }
+                    _ => Ok(parsed),
+                }
+            }
             Err(VenueError::Rejected(m)) if m.contains("-2013") || m.to_lowercase().contains("does not exist") => Ok(None),
             Err(e) => Err(e),
         }
@@ -761,5 +787,13 @@ mod tests {
         let a = parse_algo_order_json(&finished, "nxabc-s").unwrap();
         assert_eq!(a.status, VenueOrderStatus::Filled);
         assert_eq!(a.filled_qty, Decimal::from_str("0.5").unwrap());
+    }
+
+    #[test]
+    fn triggered_algo_order_points_to_real_order() {
+        let fired: Value = serde_json::from_str(r#"{"algoStatus":"FINISHED","actualOrderId":"123"}"#).unwrap();
+        assert_eq!(triggered_order_id(&fired), Some("123".to_string()));
+        let waiting: Value = serde_json::from_str(r#"{"algoStatus":"NEW","actualOrderId":""}"#).unwrap();
+        assert_eq!(triggered_order_id(&waiting), None);
     }
 }
