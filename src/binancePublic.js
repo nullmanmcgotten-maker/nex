@@ -1,0 +1,136 @@
+'use strict';
+/**
+ * binancePublic.js — rate-limited public Binance USDⓈ-M futures REST helpers.
+ *
+ * Used by server-side scanners so they work with the browser closed. Requests
+ * are serialised through one queue with a minimum spacing (default 120 ms —
+ * well inside Binance's futures weight budget) and exchangeInfo is cached.
+ */
+const { fetchJson: defaultFetchJson } = require('./httpJson');
+
+const FAPI = 'https://fapi.binance.com/fapi/v1';
+const EXCHANGE_INFO_TTL_MS = 60 * 60 * 1000;
+
+function normalizeSymbol(raw) {
+  const s = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!s || s.length < 4 || s.length > 24) return '';
+  return /^[A-Z0-9]+USDT$/.test(s) ? s : `${s}USDT`;
+}
+
+function createBinancePublic(opts = {}) {
+  const fetchJson = opts.fetchJson || defaultFetchJson;
+  const minIntervalMs = Number.isFinite(opts.minIntervalMs) ? opts.minIntervalMs : 120;
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  let lastCall = 0;
+  let queue = Promise.resolve();
+  let infoCache = null; // { at, symbols: Map<symbol, info>, list }
+
+  function throttled(url, rf = fetchJson) {
+    const run = async () => {
+      const wait = minIntervalMs - (Date.now() - lastCall);
+      if (wait > 0) await new Promise(r => setTimeout(r, wait));
+      lastCall = Date.now();
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          return await rf(url, { timeoutMs: 20000 });
+        } catch (e) {
+          const msg = String((e && e.message) || e);
+          if ((/429|418|rate/i.test(msg)) && attempt < 2) {
+            await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+            continue;
+          }
+          throw e;
+        }
+      }
+    };
+    const p = queue.then(run, run);
+    queue = p.catch(() => {});
+    return p;
+  }
+
+  async function loadExchangeInfo(force = false) {
+    if (!force && infoCache && now() - infoCache.at < EXCHANGE_INFO_TTL_MS) return infoCache;
+    const j = await throttled(`${FAPI}/exchangeInfo`);
+    const raw = Array.isArray(j && j.symbols) ? j.symbols : [];
+    const list = raw
+      .filter(s => s && s.status === 'TRADING'
+        && String(s.contractType || '').toUpperCase() === 'PERPETUAL'
+        && String(s.quoteAsset || '').toUpperCase() === 'USDT')
+      .map(s => ({
+        symbol: String(s.symbol).toUpperCase(),
+        baseAsset: String(s.baseAsset || '').toUpperCase(),
+        quoteAsset: String(s.quoteAsset || '').toUpperCase(),
+        contractType: String(s.contractType || ''),
+        pricePrecision: Number(s.pricePrecision) || 4,
+        filters: Array.isArray(s.filters) ? s.filters : [],
+      }));
+    const symbols = new Map(list.map(s => [s.symbol, s]));
+    infoCache = { at: now(), list, symbols };
+    return infoCache;
+  }
+
+  async function search(query, limit = 20) {
+    const q = String(query || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const info = await loadExchangeInfo();
+    if (!q) {
+      return info.list.slice(0, Math.min(limit, 50)).map(s => ({ symbol: s.symbol, baseAsset: s.baseAsset, quoteAsset: s.quoteAsset }));
+    }
+    const qBase = q.endsWith('USDT') ? q.slice(0, -4) : q;
+    const out = info.list
+      .filter(s => s.symbol.startsWith(q) || s.symbol.startsWith(`${qBase}USDT`) || s.baseAsset.startsWith(qBase))
+      .sort((a, b) => {
+        if (a.symbol === q || a.symbol === `${qBase}USDT`) return -1;
+        if (b.symbol === q || b.symbol === `${qBase}USDT`) return 1;
+        return a.symbol.length - b.symbol.length || a.symbol.localeCompare(b.symbol);
+      })
+      .slice(0, Math.min(limit, 50))
+      .map(s => ({ symbol: s.symbol, baseAsset: s.baseAsset, quoteAsset: s.quoteAsset }));
+    return out;
+  }
+
+  async function validateSymbol(raw) {
+    const symbol = String(raw || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,24}$/.test(symbol) || !symbol.endsWith('USDT')) {
+      return { ok: false, error: `Unknown symbol: enter a Binance USDT perpetual, e.g. BTCUSDT (got "${raw || ''}")` };
+    }
+    const info = await loadExchangeInfo();
+    const found = info.symbols.get(symbol);
+    if (!found) return { ok: false, error: `${symbol} is not a trading USDT perpetual on Binance futures` };
+    const stepSize = (found.filters.find(f => f.filterType === 'LOT_SIZE') || {}).stepSize;
+    const tickSize = (found.filters.find(f => f.filterType === 'PRICE_FILTER') || {}).tickSize;
+    return { ok: true, symbol, info: { baseAsset: found.baseAsset, quoteAsset: found.quoteAsset, stepSize, tickSize } };
+  }
+
+  async function klines(symbol, interval = '1h', limit = 300) {
+    const url = `${FAPI}/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${Math.max(1, Math.min(1500, limit))}`;
+    const raw = await throttled(url);
+    if (!Array.isArray(raw)) throw new Error((raw && raw.msg) || 'unexpected klines response');
+    return raw.map(k => ({
+      t: Number(k[0]), openTime: Number(k[0]), closeTime: Number(k[6]),
+      o: Number(k[1]), h: Number(k[2]), l: Number(k[3]), c: Number(k[4]), v: Number(k[5]),
+    })).filter(k => Number.isFinite(k.c) && k.c > 0);
+  }
+
+  async function premiumIndex() {
+    const j = await throttled(`${FAPI}/premiumIndex`);
+    return Array.isArray(j) ? j : [];
+  }
+
+  async function price(rawSymbol) {
+    const symbol = String(rawSymbol || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,24}$/.test(symbol)) throw new Error('Invalid symbol');
+    const j = await throttled(`${FAPI}/ticker/price?symbol=${encodeURIComponent(symbol)}`);
+    const p = Number(j && j.price);
+    if (!Number.isFinite(p) || p <= 0) throw new Error('No price for ' + symbol);
+    return { symbol, price: p };
+  }
+
+  async function tickers24h() {
+    const j = await throttled(`${FAPI}/ticker/24hr`);
+    return Array.isArray(j) ? j : [];
+  }
+
+  return { normalizeSymbol, loadExchangeInfo, search, validateSymbol, klines, price, premiumIndex, tickers24h, _throttled: throttled };
+}
+
+module.exports = { createBinancePublic, normalizeSymbol, FAPI };

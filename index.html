@@ -232,7 +232,12 @@
 
 <!-- ── CHARTS & TA ───────────────────────────────────────────────────────────── -->
 <div class="tab-panel" id="tab-charts">
-  <div class="card-hdr" style="padding:0 0 14px;"><span class="card-title">Charts &amp; Technical Analysis</span><span class="card-hint">Select an asset below</span></div>
+  <div class="card-hdr" style="padding:0 0 14px;"><span class="card-title">Charts &amp; Technical Analysis</span><span class="card-hint">Select an asset below or search any Binance USDT perpetual</span></div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+    <input class="inp" id="chartSearchInput" placeholder="Search any coin, e.g. ARB, BTCUSDT, SOL" style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter')chartSearchCoin(this.value)"/>
+    <button class="btn-sm" onclick="chartSearchCoin(document.getElementById('chartSearchInput').value)">🔍 Search coin</button>
+  </div>
+  <div id="chartSearchAnalysis" style="margin-bottom:14px;"></div>
   <div class="chart-picker-grid" id="chartPickerGrid"></div>
   <div id="inlineChartArea" style="margin-top:16px;"></div>
 </div>
@@ -242,11 +247,13 @@
   <div class="card-hdr" style="padding:0 0 14px;">
     <span class="card-title">Rule-Based Signal Scanner</span>
     <div style="display:flex;gap:10px;align-items:center;">
-      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Scans RSI · MACD · Bollinger Bands · EMA cross · every 30s</span>
-      <button class="btn-sm" onclick="runSignalScanner();renderScannerAlerts()">⟳ Scan Now</button>
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Server-side · RSI · MACD · Bollinger · EMA cross · patterns · runs with browser closed</span>
+      <button class="btn-sm" onclick="runSignalScanner();renderScannerAlerts()">⟳ Browser scan</button>
     </div>
   </div>
-  <div id="scannerAlerts" class="scroll-area" style="max-height:calc(100vh - 240px);"></div>
+  <div id="scannerManager" style="margin-bottom:14px;"></div>
+  <div class="card-hdr" style="padding:0 0 10px;"><span class="card-title" style="font-size:11px;color:var(--muted);">Recent server scanner signals (via Signal Hub)</span></div>
+  <div id="scannerAlerts" class="scroll-area" style="max-height:calc(100vh - 420px);"></div>
 </div>
 
 <!-- ── ORDER BOOK ───────────────────────────────────────────────────────────── -->
@@ -456,6 +463,8 @@
     <button class="btn-sm" onclick="renderTradeSignalsTab()">⟳ Refresh</button>
   </div>
   <div id="enginePanel"></div>
+  <div id="planPanel"></div>
+  <div id="hubPanel"></div>
   <div id="tradeSignalsPanel"></div>
   <div id="labSignalsBlock"></div>
   <div style="margin-top:24px;padding-top:16px;border-top:1px solid var(--border2);">
@@ -1004,6 +1013,9 @@
 <script src="src/alphaFeeds.js"></script>
 <script src="src/telegramSignals.js"></script>
 <script src="src/enginePanel.js"></script>
+<script src="src/planPanel.js"></script>
+<script src="src/hubPanel.js"></script>
+<script src="src/scannerPanel.js"></script>
 <script src="src/expert.js"></script>
 <script src="src/tradingview.js"></script>
 <script src="src/backtester.js"></script>

@@ -12,6 +12,15 @@ const { createLabApi } = require('./lab/api');
 const { createResearch } = require('./src/research');
 const { createEngineClient, DEFAULT_BASE_URL } = require('./src/engineClient');
 const { createEngineRoutes } = require('./src/engineRoutes');
+const { createSignalHub } = require('./src/signalHub');
+const { createHubRoutes } = require('./src/hubRoutes');
+const { createBinancePublic } = require('./src/binancePublic');
+const { createScanner } = require('./src/scanner');
+const { createScannerRoutes } = require('./src/scannerRoutes');
+const { createPerpSignalSource } = require('./src/perpSignals');
+const { createPlanStore } = require('./src/planStore');
+const { createPlanRoutes } = require('./src/planRoutes');
+const { createTelegramApprovals } = require('./src/telegramApprovals');
 const research = createResearch({ dataDir: path.join(__dirname, 'data') });
 // The Rust engine owns order execution (engine/, 127.0.0.1:8787). Node only
 // proxies status/signals/approvals/kill/modes to it; the shared secret stays
@@ -23,7 +32,70 @@ try { engineClient = createEngineClient(); } catch (e) {
   engineClient = createEngineClient({ baseUrl: DEFAULT_BASE_URL });
 }
 const engineRoutes = createEngineRoutes({ client: engineClient });
-const lab = createLabApi({ forexHistory: (q) => research.getForexHistory(q), engineClient });
+
+// Phase 1: unified server-side signal hub. All sources publish here and the
+// hub fans out to in-app, browser push and Telegram with per-source toggles.
+const hub = createSignalHub({
+  dataDir: path.join(__dirname, 'data', 'hub'),
+  log: (level, msg, meta) => console.log(`[hub] ${msg}`, meta ? JSON.stringify(meta) : ''),
+  notify: async (record, text) => {
+    const token = research.vault.get('telegram.botToken', 'TELEGRAM_BOT_TOKEN');
+    const chat = research.vault.get('telegram.chatId', 'TELEGRAM_CHAT_ID');
+    if (!token || !chat) return false;
+    await research.sendTelegram(text);
+    return true;
+  },
+});
+const hubRoutes = createHubRoutes({ hub });
+const binancePublic = createBinancePublic();
+const scanner = createScanner({
+  dataDir: path.join(__dirname, 'data', 'scanner'),
+  hub,
+  binance: binancePublic,
+  log: (level, msg, meta) => console.log(`[scanner] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+const scannerRoutes = createScannerRoutes({ scanner });
+const perpSignalSource = createPerpSignalSource({
+  hub,
+  binance: binancePublic,
+  symbols: () => scanner.getConfig().coins.filter(c => !c.paused).map(c => c.symbol),
+  log: (level, msg, meta) => console.log(`[trade-signals] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+// Phase 3: entry plans + owner-only Telegram approval buttons. Plans never
+// place orders; only an explicit approve() sends the plan id to the engine.
+const plans = createPlanStore({
+  dataDir: path.join(__dirname, 'data', 'plans'),
+  engine: engineClient,
+  priceProvider: async (symbol) => (await binancePublic.price(symbol)).price,
+  notify: async (text, opts) => research.sendTelegram(text, { reply_markup: opts && opts.reply_markup }),
+  editTelegram: async (messageId, text, opts) => research.editTelegram(messageId, text, { reply_markup: opts && opts.reply_markup }),
+  log: (level, msg, meta) => console.log(`[plans] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+const planRoutes = createPlanRoutes({
+  plans,
+  getCandles: async (symbol, tf) => {
+    const out = await scanner.candlesForSearch({ symbol, tf, limit: 300 });
+    if (!out || !out.ok) throw new Error((out && out.error) || 'could not load candles');
+    return out.candles;
+  },
+  log: (level, msg, meta) => console.log(`[plans] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+const telegramApprovals = createTelegramApprovals({
+  plans,
+  dataDir: path.join(__dirname, 'data', 'plans'),
+  api: (method, payload, opts) => research.telegramApi(method, payload, opts),
+  getOwnerIds: () => [
+    research.vault.get('telegram.ownerId', 'TELEGRAM_OWNER_ID'),
+    research.vault.get('telegram.chatId', 'TELEGRAM_CHAT_ID'),
+  ],
+  log: (level, msg, meta) => console.log(`[approvals] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+if (process.env.NEXUS_DISABLE_BACKGROUND !== '1') {
+  scanner.start();
+  perpSignalSource.start(60_000);
+  telegramApprovals.start();
+}
+const lab = createLabApi({ forexHistory: (q) => research.getForexHistory(q), engineClient, hub });
 lab.startScheduler();
 
 const PORT = process.env.PORT && isNaN(Number(process.env.PORT)) ? process.env.PORT : (Number(process.env.PORT) || 3000);   // env PORT lets hosts (Passenger, PM2, Docker) choose
@@ -460,7 +532,10 @@ const server = http.createServer((req, res) => {
 
     if (p.startsWith('/api/research/')) return research.handle(req, res, p);  // loopback-only; see src/research.js
     if (p.startsWith('/api/lab/')) return lab.handle(req, res, p);   // loopback-only; see lab/api.js
+    if (p.startsWith('/api/hub/')) return hubRoutes.handle(req, res, p);       // loopback-only; see src/hubRoutes.js
+    if (p.startsWith('/api/scanner/')) return scannerRoutes.handle(req, res, p); // loopback-only; see src/scannerRoutes.js
     if (p.startsWith('/api/engine/')) return engineRoutes.handle(req, res, p);  // loopback-only; see src/engineRoutes.js
+    if (p === '/api/plans' || p.startsWith('/api/plans/') || p.startsWith('/api/approve/') || p.startsWith('/api/reject/')) return planRoutes.handle(req, res, p); // loopback-only; see src/planRoutes.js
 
     const user = auth.attachUser(req); // null if not logged in / session expired
 
@@ -499,8 +574,12 @@ process.on('unhandledRejection', (err) => {
   console.error('[server] unhandled rejection (server stays up):', err?.message || err);
 });
 
-process.on('SIGINT',  () => { signalEngine.stop().finally(() => process.exit(0)); });
-process.on('SIGTERM', () => { signalEngine.stop().finally(() => process.exit(0)); });
+function shutdown() {
+  try { scanner.stop(); perpSignalSource.stop(); telegramApprovals.stop(); } catch (_) {}
+  signalEngine.stop().finally(() => process.exit(0));
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 server.listen(PORT, () => {
   console.log(`

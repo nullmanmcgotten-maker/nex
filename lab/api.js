@@ -49,6 +49,32 @@ function createLabApi(opts = {}) {
   }
   const engineBridge = opts.engineBridge !== undefined ? opts.engineBridge
     : (engineClient && process.env.NEXUS_ENGINE_BRIDGE !== '0' ? createEngineBridge({ client: engineClient }) : null);
+  const hub = opts.hub || null;
+  async function publishPaperSignalsToHub(signals) {
+    if (!hub || !Array.isArray(signals)) return;
+    for (const s of signals) {
+      try {
+        const symRaw = String(s.symbol || s.pair || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (!symRaw) continue;
+        const symbol = /USDT$/.test(symRaw) ? symRaw : `${symRaw}USDT`;
+        const side = String(s.side || '').toLowerCase() === 'short' ? 'short' : 'long';
+        const strat = String(s.strategy || s.strategyId || 'lab').toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 40);
+        await hub.publish({
+          id: `lab:${s.id}`,
+          type: 'signal',
+          source: `strategy:${strat}`,
+          sourceLabel: `Lab · ${s.strategy || s.strategyId || 'strategy'}`,
+          symbol,
+          side,
+          timeframe: s.tf || '',
+          reasons: [`${s.strategy || s.strategyId || 'Lab strategy'} ${side} setup`, `entry ${s.entry} · stop ${s.stop}`],
+          price: s.entry != null ? String(s.entry) : null,
+          createdAt: Date.now(),
+          expiresAt: Number.isFinite(Number(s.expiresAt)) ? Number(s.expiresAt) : Date.now() + 15 * 60_000,
+        });
+      } catch (_) { /* hub failure never breaks paper trading */ }
+    }
+  }
   const pushPaperToEngine = () => {
     if (!engineBridge) return;
     try { Promise.resolve(engineBridge.pushPaperSignals(paper.liveSignals())).catch(() => {}); } catch (_) {}
@@ -56,6 +82,7 @@ function createLabApi(opts = {}) {
   async function paperPass() {
     await paper.schedulerPass();
     if (engineBridge) { try { await engineBridge.pushPaperSignals(paper.liveSignals()); } catch (_) {} }
+    try { await publishPaperSignalsToHub(paper.liveSignals()); } catch (_) {}
   }
   let paperTimer = null;
   const startScheduler = () => { if (paperTimer) return; paperTimer = setInterval(() => { paperPass().catch(() => {}); }, 30e3); if (paperTimer.unref) paperTimer.unref(); };

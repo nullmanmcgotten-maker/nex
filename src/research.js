@@ -19,6 +19,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
 const { describeError } = require('./httpJson');
 const { createKeyVault } = require('./keyVault');
 const {
@@ -130,6 +131,7 @@ function createResearch(opts = {}) {
     storeFile: opts.usageFile === undefined ? path.join(dataDir, 'usage.json') : opts.usageFile,
     now: opts.now,
   });
+  const customRequest = typeof opts.request === 'function';
   const request = opts.request || defaultRequest;
   const now = opts.now || (() => Date.now());
 
@@ -1181,16 +1183,75 @@ function createResearch(opts = {}) {
     return { ok: true, results, sources: publicSources() };
   }
 
-  async function sendTelegram(text) {
+  /**
+   * Call any Telegram Bot API method server-side. The token never leaves the
+   * server and errors are redacted. `payload` is sent as JSON.
+   */
+  async function telegramApi(method, payload = {}, opts = {}) {
+    const provider = getProvider('telegram');
+    const values = resolveValues(provider, vault);
+    if (!values.botToken) throw new Error('Telegram bot token must be configured in Settings first');
+    if (/[^A-Za-z0-9_]/.test(String(method || ''))) throw new Error('Invalid Telegram method');
+    const body = JSON.stringify(payload || {});
+    const url = `https://api.telegram.org/bot${values.botToken}/${method}`;
+    let j;
+    if (customRequest) {
+      j = await reqJson(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+      }, secretsOf(values));
+    } else {
+      // Use https with family:4 — global fetch can fail with an empty "fetch failed"
+      // on hosts with a broken IPv6 path (same issue documented in httpJson.js).
+      const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 20000;
+      j = await new Promise((resolve, reject) => {
+        const req = https.request(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'User-Agent': 'NexusPortfolio/4.1' },
+          timeout: timeoutMs,
+          family: 4,
+        }, res => {
+          let data = ''; res.on('data', c => { data += c; });
+          res.on('end', () => {
+            try { resolve(JSON.parse(data)); }
+            catch (_) { reject(new Error(`Telegram returned HTTP ${res.statusCode} (non-JSON)`)); }
+          });
+        });
+        req.on('error', e => reject(new Error(describeError(e))));
+        req.on('timeout', () => { req.destroy(); reject(new Error('Telegram request timed out')); });
+        req.end(body);
+      });
+    }
+    if (!j || !j.ok) throw new Error(redact((j && j.description) || `Telegram ${method} failed`, secretsOf(values)));
+    return j.result;
+  }
+
+  async function sendTelegram(text, opts = {}) {
     const provider = getProvider('telegram');
     const values = resolveValues(provider, vault);
     if (!values.botToken || !values.chatId) throw new Error('Telegram bot token and chat ID must be configured in Settings first');
-    const j = await reqJson(`https://api.telegram.org/bot${values.botToken}/sendMessage`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: values.chatId, text: String(text || 'NEXUS test alert'), parse_mode: 'HTML' }),
-    }, secretsOf(values));
-    if (!j || !j.ok) throw new Error(redact((j && j.description) || 'Telegram send failed', secretsOf(values)));
-    return { ok: true, messageId: j.result && j.result.message_id };
+    const payload = {
+      chat_id: opts.chatId || values.chatId,
+      text: String(text || 'NEXUS test alert'),
+      parse_mode: opts.parse_mode || 'HTML',
+    };
+    if (opts.reply_markup) payload.reply_markup = opts.reply_markup;
+    if (opts.disable_notification) payload.disable_notification = true;
+    const res = await telegramApi('sendMessage', payload);
+    return { ok: true, messageId: res && res.message_id };
+  }
+
+  async function editTelegram(messageId, text, opts = {}) {
+    const provider = getProvider('telegram');
+    const values = resolveValues(provider, vault);
+    if (!values.botToken || !values.chatId) throw new Error('Telegram bot token and chat ID must be configured in Settings first');
+    const payload = {
+      chat_id: opts.chatId || values.chatId,
+      message_id: Number(messageId),
+      text: String(text || ''),
+      parse_mode: opts.parse_mode || 'HTML',
+    };
+    if (opts.reply_markup) payload.reply_markup = opts.reply_markup;
+    return telegramApi('editMessageText', payload);
   }
 
   // ── HTTP plumbing ──────────────────────────────────────────────────────
@@ -1298,7 +1359,7 @@ function createResearch(opts = {}) {
 
   return {
     handle, vault, governor, publicSources, saveKeys, deleteKeys, testProvider, testAll,
-    getFundamentals, getCalendar, getMacroSeries, getForexCandles, getForexHistory, getCryptoNews, getCryptoEvents, sendTelegram,
+    getFundamentals, getCalendar, getMacroSeries, getForexCandles, getForexHistory, getCryptoNews, getCryptoEvents, sendTelegram, editTelegram, telegramApi,
     detectType, parseForexPair, parseForexFactoryXml: (xml) => parseForexFactoryXml(xml), health,
   };
 }
