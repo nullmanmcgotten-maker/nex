@@ -120,6 +120,8 @@ function normalizeRecord(input, opts = {}) {
   if (input.score != null && Number.isFinite(Number(input.score))) record.score = Number(input.score);
   if (input.venue) record.venue = clampStr(input.venue, 32);
   if (input.sourceLabel) record.sourceLabel = clampStr(input.sourceLabel, 80);
+  if (input.missed === true) record.missed = true;
+  if (Number.isFinite(Number(input.candleTime)) && Number(input.candleTime) > 0) record.candleTime = Number(input.candleTime);
   return { record };
 }
 
@@ -233,18 +235,28 @@ function createSignalHub(opts = {}) {
     }
 
     const cooldownMs = state.settings.cooldownMs;
-    if (cooldownMs > 0) {
-      const key = `${record.source}::${record.symbol}`;
-      const last = state.records.find(r => `${r.source}::${r.symbol}` === key);
+    if (cooldownMs > 0 && !record.missed) {
+      // Cool down one setup (symbol, timeframe, kind, side), not everything on a coin.
+      const keyOf = r => {
+        const kind = /^(scanner|pattern):/.test(r.id) ? r.id.split(':').slice(0, -1).join(':') : '';
+        return `${r.source}::${r.symbol}::${r.timeframe}::${r.side}::${kind}`;
+      };
+      const key = keyOf(record);
+      const last = state.records.find(r => keyOf(r) === key);
       if (last && t - last.createdAt < cooldownMs) {
         return { accepted: false, reason: 'cooldown', record, lastAt: last.createdAt };
       }
     }
 
     const ch = channelFor(record);
-    const delivered = { inApp: !!ch.inApp, browserPush: !!ch.browserPush, telegram: false };
+    // Missed candles are recorded for review only: never alerted or routed to
+    // sessions/trading as a fresh signal.
+    const effectiveCh = record.missed
+      ? { inApp: true, browserPush: false, telegram: false }
+      : ch;
+    const delivered = { inApp: !!effectiveCh.inApp, browserPush: !!effectiveCh.browserPush, telegram: false };
     record.createdAt = t;
-    record.channels = { ...ch };
+    record.channels = { ...effectiveCh };
 
     state.records.unshift(record);
     if (state.records.length > MAX_RECORDS) state.records.length = MAX_RECORDS;
@@ -252,12 +264,13 @@ function createSignalHub(opts = {}) {
     pruneSeen();
     save();
 
-    // Server-side subscribers (e.g. timed sessions) see every accepted record.
-    if (onPublish) {
+    // Server-side subscribers (e.g. timed sessions) see every accepted record
+    // except MISSED ones, which are history only.
+    if (onPublish && !record.missed) {
       try { Promise.resolve(onPublish({ ...record })).catch(() => {}); } catch (_) {}
     }
 
-    if (ch.telegram && notify) {
+    if (effectiveCh.telegram && notify) {
       try {
         const formatted = formatTelegram(record);
         const out = await notify(record, formatted);

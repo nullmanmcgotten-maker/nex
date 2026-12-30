@@ -7,8 +7,25 @@
  * POST /api/hub/settings               { cooldownMs?, sources: { cat: { inApp, browserPush, telegram } } }
  * POST /api/hub/publish                (ingest one record; also used by external local sources)
  * POST /api/hub/test                   (publish a sample record through the normal fan-out)
+ * GET  /api/hub/telegram-rejects       (review list of gate-rejected Telegram calls)
  */
+const fs = require('fs');
 const { SOURCE_CATEGORIES, SOURCE_LABELS } = require('./signalHub');
+
+function readRejects(file, limit = 100) {
+  if (!file) return [];
+  let lines;
+  try { lines = fs.readFileSync(file, 'utf8').split('\n'); } catch (_) { return []; }
+  const rows = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row === 'object') rows.push(row);
+    } catch (_) { /* skip partial/corrupt line */ }
+  }
+  return rows.slice(-limit).reverse();
+}
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const HOST_OK = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
@@ -50,7 +67,7 @@ function send(res, code, body) {
   res.end(JSON.stringify(body));
 }
 
-function createHubRoutes({ hub } = {}) {
+function createHubRoutes({ hub, rejectsFile } = {}) {
   if (!hub) throw new Error('createHubRoutes needs a hub');
 
   async function handle(req, res, p) {
@@ -70,6 +87,15 @@ function createHubRoutes({ hub } = {}) {
           symbol: u.searchParams.get('symbol'),
         });
         return send(res, 200, { ok: true, signals, serverTime: Date.now() });
+      }
+
+      if (p === '/api/hub/telegram-rejects') {
+        if (m !== 'GET') return send(res, 405, { error: 'Method not allowed' });
+        const limit = Math.min(Math.max(Number(u.searchParams.get('limit')) || 100, 1), 500);
+        const since = Number(u.searchParams.get('since'));
+        let rejects = readRejects(rejectsFile, 500);
+        if (Number.isFinite(since) && since > 0) rejects = rejects.filter(r => Number(r.at) > since);
+        return send(res, 200, { ok: true, rejects: rejects.slice(0, limit), serverTime: Date.now() });
       }
 
       if (p === '/api/hub/settings') {
@@ -129,4 +155,4 @@ function createHubRoutes({ hub } = {}) {
   return { handle };
 }
 
-module.exports = { createHubRoutes, guard };
+module.exports = { createHubRoutes, guard, readRejects };

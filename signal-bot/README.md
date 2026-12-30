@@ -19,7 +19,10 @@ to a scheduler); only `auto_small` and `auto` send entries automatically.
 - `gate.py` — hard gate `tradeable()` (explicit side, entry, stop, targets, correct sides, reward >= 1.5x risk) plus `passes_market()` (symbol exists, volume, price near entry).
 - `listener.py` — Telethon wiring, edits/deletions, cross-group copy dedupe, concurrent group catch-up.
 - `shadow.py` — shadow outcome book, per-group scorecard from own tracked results, consensus score (never an entry gate).
-- `poster.py` — builds the engine Signal JSON with string prices and posts it over loopback with the shared secret.
+- `poster.py` — builds the engine Signal JSON with string prices and posts it over loopback with the shared secret; also has `HubClient`/`build_hub_record` to report gated calls to the signal hub (`/api/hub/publish`) for alerts.
+- `rejects.py` — persistent JSONL review list of gate-rejected calls (`rejectsPath`, default `signal-bot/rejects.jsonl`), exposed in the dashboard Signal Hub panel via `/api/hub/telegram-rejects`.
+
+Tradeable Telegram calls are reported to the hub in the background (retried without blocking ingestion); rejected calls never reach the engine or hub alerts and are appended to the review list with their reason and gate checks.
 
 ## Run
 

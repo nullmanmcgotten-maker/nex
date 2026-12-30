@@ -97,3 +97,22 @@ test('formatTelegram escapes HTML and includes reasons/id', () => {
   assert.match(text, /RSI &lt; 30 &amp; rising/);
   assert.match(text, /id: /);
 });
+
+test('missed records are stored for review without cooldown, alerts or session routing', async () => {
+  const sent = [];
+  let routed = 0;
+  const hub = createSignalHub({
+    dataDir: tmpDir(), now: () => 1000,
+    notify: async () => { sent.push(1); return true; },
+    onPublish: () => { routed += 1; },
+  });
+  const r = await hub.publish(base({ id: 'missed-1', missed: true, candleTime: 500 }));
+  assert.equal(r.accepted, true);
+  assert.equal(r.record.missed, true);
+  assert.equal(r.record.candleTime, 500);
+  assert.equal(r.delivered.telegram, false);
+  assert.equal(sent.length, 0);
+  assert.equal(routed, 0);
+  const r2 = await hub.publish(base({ id: 'missed-2', missed: true, candleTime: 600 }));
+  assert.equal(r2.accepted, true, 'missed history is never dropped by cooldown');
+});

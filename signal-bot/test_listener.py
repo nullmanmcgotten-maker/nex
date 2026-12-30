@@ -380,3 +380,98 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HubReportTests(unittest.IsolatedAsyncioTestCase):
+    def make_hub_pipeline(self, transport=None, reject_path=None):
+        from poster import HubClient
+        from rejects import RejectLog
+
+        records = []
+
+        def default_transport(url, record):
+            records.append((url, record))
+            return {"ok": True, "accepted": True}
+
+        hub = HubClient(base_url="http://127.0.0.1:3000", transport=transport or default_transport)
+        pipe, shadow, sent = make_pipeline()
+        rejects = RejectLog(reject_path)
+        pipe.hub_client = hub
+        pipe.reject_log = rejects
+        return pipe, shadow, sent, records, rejects
+
+    async def test_tradeable_call_is_reported_to_hub_once(self):
+        pipe, shadow, sent, records, _ = self.make_hub_pipeline()
+        res = await pipe.handle_message(msg(GOOD))
+        self.assertEqual(res["action"], "sent")
+        await pipe.flush_reports()
+        self.assertEqual(len(sent), 1, "engine still receives the signal")
+        self.assertEqual(len(records), 1)
+        url, rec = records[0]
+        self.assertTrue(url.endswith("/api/hub/publish"))
+        self.assertEqual(rec["id"], "telegram:-100:1")
+        self.assertEqual(rec["type"], "signal")
+        self.assertEqual(rec["source"], "telegram:-100")
+        self.assertEqual(rec["symbol"], "BTCUSDT")
+        self.assertEqual(rec["side"], "long")
+        self.assertEqual(rec["price"], "65200")
+        self.assertTrue(rec["reasons"])
+        # Re-delivery is deduped and does not report again.
+        await pipe.handle_message(msg(GOOD))
+        await pipe.flush_reports()
+        self.assertEqual(len(records), 1)
+
+    async def test_rejected_call_is_logged_in_review_list_not_reported(self):
+        import tempfile, os
+        from rejects import RejectLog
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "rejects.jsonl")
+            pipe, shadow, sent, records, rejects = self.make_hub_pipeline(reject_path=path)
+            bad = "BTC/USDT LONG Entry: 100 Stop: 105 TP: 130"
+            res = await pipe.handle_message(msg(bad, message_id=42))
+            self.assertEqual(res["action"], "rejected")
+            await pipe.flush_reports()
+            self.assertEqual(records, [])
+            self.assertEqual(len(rejects.rows), 1)
+            row = rejects.rows[0]
+            self.assertEqual(row["reason"], "stop_wrong_side")
+            self.assertEqual(row["pair"], "BTC/USDT")
+            self.assertEqual(row["message_id"], 42)
+            self.assertIn("stop", row["checks"])
+            # persisted and readable across restart
+            loaded = RejectLog(path)
+            self.assertEqual(loaded.rows[0]["reason"], "stop_wrong_side")
+            # chatter is not a rejected call
+            await pipe.handle_message(msg("Good morning everyone!", message_id=43))
+            self.assertEqual(len(rejects.rows), 1)
+
+    async def test_hub_report_does_not_block_listener_and_retries(self):
+        import threading, time
+        from poster import HubClient
+        from rejects import RejectLog
+
+        gate_event = threading.Event()
+        attempts = []
+        records = []
+
+        def transport(url, record):
+            attempts.append(record["id"])
+            if len(attempts) == 1:
+                raise RuntimeError("hub down")
+            gate_event.wait(timeout=1.0)
+            records.append(record)
+            return {"ok": True}
+
+        hub = HubClient(base_url="http://127.0.0.1:3000", transport=transport)
+        pipe, shadow, sent = make_pipeline()
+        pipe.hub_client = hub
+        pipe.reject_log = RejectLog(None)
+        t0 = time.monotonic()
+        res = await pipe.handle_message(msg(GOOD))
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res["action"], "sent")
+        self.assertLess(elapsed, 0.2, "listener handle_message must not wait for the hub")
+        gate_event.set()
+        await pipe.flush_reports()
+        self.assertEqual(len(records), 1)
+        self.assertGreaterEqual(len(attempts), 2)

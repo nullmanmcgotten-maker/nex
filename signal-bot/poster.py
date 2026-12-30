@@ -18,6 +18,7 @@ from gate import GateResult, tradeable
 from parser import ParsedSignal
 
 DEFAULT_ENGINE_URL = "http://127.0.0.1:8787"
+DEFAULT_HUB_URL = "http://127.0.0.1:3000"
 DEFAULT_TTL_MS = 15 * 60 * 1000  # Telegram calls go stale quickly
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -91,8 +92,100 @@ def check_loopback(url: str) -> str:
     u = urllib.parse.urlparse(url)
     host = (u.hostname or "").lower()
     if u.scheme != "http" or host not in LOOPBACK_HOSTS:
-        raise ValueError(f"engine URL must be http loopback, got {url!r}")
+        raise ValueError(f"URL must be http loopback, got {url!r}")
     return url.rstrip("/")
+
+
+def build_hub_record(
+    parsed: ParsedSignal,
+    gate: GateResult,
+    *,
+    sig_id: str,
+    now_ms: int = 0,
+    ttl_ms: int = DEFAULT_TTL_MS,
+) -> Dict:
+    """Build the signal-hub record for a gated Telegram call."""
+    if not gate.ok:
+        raise ValueError(f"cannot report rejected gate to hub: {gate.reason}")
+    pair = (parsed.pair or "").upper()
+    symbol = pair.replace("/", "").replace("-", "").replace("_", "")
+    reasons = [
+        f"Telegram {gate.side} call @ {dec_str(gate.entry_limit)}",
+        f"Stop {dec_str(gate.stop)} · TP1 {dec_str(gate.take_profit)}",
+    ]
+    if len(gate.targets) > 1:
+        reasons.append("Targets " + " / ".join(dec_str(t) for t in gate.targets))
+    if gate.risk_reward is not None:
+        reasons.append(f"Reward/risk {gate.risk_reward:.2f}")
+    hub_id = sig_id if str(sig_id).startswith("telegram:") else f"telegram:{sig_id}"
+    return {
+        "id": hub_id,
+        "type": "signal",
+        "source": signal_source(parsed.chat_id) if parsed.chat_id is not None else "telegram",
+        "sourceLabel": f"Telegram call · {pair}",
+        "symbol": symbol,
+        "side": gate.side,
+        "timeframe": parsed.timeframe or "",
+        "price": dec_str(gate.entry_limit),
+        "reasons": reasons,
+        "createdAt": int(now_ms),
+        "expiresAt": int(now_ms + ttl_ms),
+    }
+
+
+class HubError(RuntimeError):
+    pass
+
+
+def _default_hub_transport(url: str, payload: Dict, timeout: float = 5.0) -> Dict:
+    data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Nexus-Settings": "1",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        finally:
+            try:
+                e.close()
+            except Exception:
+                pass
+        raise HubError(f"hub HTTP {e.code}: {body[:200]}") from e
+    except urllib.error.URLError as e:
+        raise HubError(f"hub unreachable: {e.reason}") from e
+
+
+class HubClient:
+    """Report gated Telegram calls to the local NEXUS signal hub."""
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_HUB_URL,
+        transport: Optional[Callable[[str, Dict], Dict]] = None,
+        timeout: float = 5.0,
+    ):
+        self.base_url = check_loopback(base_url)
+        self.timeout = timeout
+        self._transport = transport
+
+    def report(self, record: Dict) -> Dict:
+        url = f"{self.base_url}/api/hub/publish"
+        if self._transport is not None:
+            return self._transport(url, record)
+        return _default_hub_transport(url, record, self.timeout)
 
 
 def _default_transport(url: str, secret: str, payload: Dict, timeout: float = 5.0) -> Dict:

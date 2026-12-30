@@ -147,3 +147,47 @@ test('scanOnce publishes scanner events to the hub with full symbol and dedupes 
   await scanner.scanOnce();
   assert.equal(hub.list({ limit: 50 }).length, before);
 });
+
+test('scanOnce evaluates candles missed during an outage and marks them MISSED, not fresh', async () => {
+  const dataDir = dir();
+  const step = 3_600_000;
+  const series = [];
+  for (let i = 0; i < 280; i++) {
+    const close = i === 278 ? 70 : 100; // RSI oversold event on candle 278, recovers on 279
+    series.push({
+      t: NOW - (280 - i) * step,
+      closeTime: NOW - (279 - i) * step,
+      o: 100, h: 101, l: 69, c: close, v: 10,
+    });
+  }
+  // Seed the candle cache and last-scanned state as if the app stopped before
+  // candle 278 closed.
+  fs.mkdirSync(path.join(dataDir, 'candles'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'candles', 'ARBUSDT_1h.json'), JSON.stringify(series));
+  fs.writeFileSync(path.join(dataDir, 'scan-state.json'), JSON.stringify({
+    version: 1, lastScanned: { 'ARBUSDT:1h': series[277].t },
+  }));
+  fs.writeFileSync(path.join(dataDir, 'scanner.json'), JSON.stringify({
+    version: 1, coins: [{ symbol: 'ARBUSDT', timeframes: ['1h'], paused: false, addedAt: NOW }],
+  }));
+
+  const hub = createSignalHub({ dataDir: dir(), now: () => NOW, notify: async () => { throw new Error('missed must not notify'); } });
+  const b = fakeBinance();
+  b.klines = async () => series;
+  const scanner = createScanner({ dataDir, hub, binance: b, now: () => NOW });
+  const r = await scanner.scanOnce();
+  assert.equal(r.ok, true);
+  const recs = hub.list({ limit: 50 });
+  assert.ok(recs.length >= 1, 'missed candle signal is logged to the hub');
+  const missed = recs.find(x => x.id.endsWith(`:${series[278].t}`));
+  assert.ok(missed, 'signal from the missed candle is present');
+  assert.equal(missed.missed, true);
+  assert.equal(missed.channels.telegram, false);
+  assert.ok(r.results.some(x => x.candleTime === series[278].t && x.missed === true));
+
+  // Restart/scans do not re-emit the same missed candle.
+  const before = hub.list({ limit: 50 }).length;
+  const scanner2 = createScanner({ dataDir, hub, binance: b, now: () => NOW });
+  await scanner2.scanOnce();
+  assert.equal(hub.list({ limit: 50 }).length, before);
+});

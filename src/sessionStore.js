@@ -1123,6 +1123,7 @@ function createSessionStore(opts = {}) {
   /** Feed a hub record to every running session that matches it. */
   async function onRecord(record, options = {}) {
     if (!record || typeof record !== 'object') return [];
+    if (record.missed === true) return [];
     const symbol = normSymbol(record.symbol);
     const targets = state.sessions.filter(s => s.status === 'running' && s.symbol === symbol && strategyMatches(s, record));
     const results = [];

@@ -22,13 +22,24 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
 from gate import GateResult, tradeable
 from parser import ParsedSignal, parse_message
-from poster import EngineClient, TelegramPoster, check_loopback, signal_id
+from poster import (
+    DEFAULT_HUB_URL,
+    DEFAULT_TTL_MS,
+    EngineClient,
+    HubClient,
+    TelegramPoster,
+    build_hub_record,
+    check_loopback,
+    signal_id,
+)
+from rejects import RejectLog
 from shadow import ShadowBook
 
 DEFAULT_LOOKBACK_HOURS = 24
@@ -55,11 +66,20 @@ class SignalPipeline:
         *,
         dedupe_window_ms: int = DEFAULT_DEDUPE_HOURS * 3600 * 1000,
         now_fn: Callable[[], int] = now_ms,
+        hub_client: Optional[HubClient] = None,
+        reject_log: Optional[RejectLog] = None,
+        hub_ttl_ms: int = DEFAULT_TTL_MS,
+        log: Optional[Any] = None,
     ):
         self.shadow = shadow
         self.poster = poster
         self.dedupe_window_ms = dedupe_window_ms
         self.now_fn = now_fn
+        self.hub_client = hub_client
+        self.reject_log = reject_log if reject_log is not None else RejectLog(None)
+        self.hub_ttl_ms = hub_ttl_ms
+        self.log = log or logging.getLogger("nexus.signal-bot")
+        self._report_tasks: set = set()
         # (chat_id, message_id) -> {id, call, tradeable, reason, levels, revision, edit_ms}
         self.calls: Dict[Tuple[str, int], dict] = {}
         self.last_seen_ms: int = 0
@@ -82,6 +102,62 @@ class SignalPipeline:
 
     def _call_id(self, chat_id, message_id, edit_ms: Optional[int]) -> str:
         return signal_id(chat_id, message_id, 0, edit_ms)
+
+    def _schedule_hub_report(self, parsed: ParsedSignal, gate: GateResult, sig_id: str) -> None:
+        """Report a tradeable call to the hub without blocking the listener."""
+        if self.hub_client is None or not gate.ok:
+            return
+        try:
+            record = build_hub_record(
+                parsed, gate, sig_id=sig_id, now_ms=self.now_fn(), ttl_ms=self.hub_ttl_ms
+            )
+        except Exception as e:  # noqa: BLE001 - alerting must never break ingestion
+            self.log.warning("hub record build failed for %s: %s", sig_id, e)
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self._send_hub_report(record))
+        except RuntimeError:
+            return
+        self._report_tasks.add(task)
+        task.add_done_callback(self._report_tasks.discard)
+
+    async def _send_hub_report(self, record: Dict) -> None:
+        for attempt in range(1, 4):
+            try:
+                await asyncio.to_thread(self.hub_client.report, record)
+                return
+            except Exception as e:  # noqa: BLE001 - retried in the background
+                if attempt >= 3:
+                    self.log.warning("hub report failed for %s: %s", record.get("id"), e)
+                    return
+                await asyncio.sleep(0.3 * attempt)
+
+    async def flush_reports(self) -> None:
+        """Wait for in-flight hub reports (used by tests and shutdown)."""
+        while True:
+            pending = [t for t in self._report_tasks if not t.done()]
+            for t in list(self._report_tasks):
+                if t.done():
+                    self._report_tasks.discard(t)
+            if not pending:
+                return
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _log_reject(self, parsed: ParsedSignal, gate: GateResult, reason: str, text: str, now: int, edited: bool) -> None:
+        try:
+            self.reject_log.add({
+                "at": int(now),
+                "chat_id": str(parsed.chat_id) if parsed.chat_id is not None else None,
+                "message_id": parsed.message_id,
+                "pair": parsed.pair,
+                "side": parsed.side or gate.side,
+                "reason": reason,
+                "checks": list(gate.checks),
+                "text": (text or "")[:500],
+                "edited": bool(edited),
+            })
+        except Exception as e:  # noqa: BLE001 - review logging must not break ingestion
+            self.log.warning("reject log write failed: %s", e)
 
     def _supersede_open(self, chat_id, message_id, new_id: str, reason: str, now: int) -> None:
         base = f"telegram:{chat_id}:{message_id}"
@@ -238,6 +314,7 @@ class SignalPipeline:
                     self.shadow.record(
                         sid, chat_id, parsed.pair, gate.side, gate.entry_limit, gate.stop, gate.targets, now
                     )
+                    self._schedule_hub_report(parsed, gate, sid)
                 self._register_fingerprint(fingerprint, chat_id, message_id, ts, sid if gate.ok else None)
                 self.calls[key] = {
                     "id": sid,
@@ -252,6 +329,7 @@ class SignalPipeline:
                 return {"action": "engine_error", "id": sid, "error": result.get("error"), "payload": result.get("payload")}
 
             self.stats["rejected"] += 1
+            self._log_reject(parsed, gate, reason, text, now, edited or edit_ms is not None)
             self._register_fingerprint(fingerprint, chat_id, message_id, ts, None)
             self.shadow.seen_fingerprints.get(fingerprint, {})["rejected"] = True
             self.shadow.seen_fingerprints.get(fingerprint, {})["reason"] = reason
@@ -277,6 +355,7 @@ class SignalPipeline:
             "pending_post": False,
         }
         self.stats["sent"] += 1
+        self._schedule_hub_report(parsed, gate, sid)
         self._save()
         return {
             "action": "sent",
@@ -511,7 +590,17 @@ async def run_async(config_path: str = "signal-bot/config.json") -> None:
     client = EngineClient(base_url=engine_url, secret=secret)
     poster = TelegramPoster(client, venue=venue, ttl_ms=ttl_ms)
     shadow = ShadowBook(cfg.get("statePath", "signal-bot/state.json"), cost_r=__import__("decimal").Decimal(str(cfg.get("costR", "0.05"))))
-    pipeline = SignalPipeline(shadow, poster, dedupe_window_ms=dedupe_ms)
+    hub_url = os.environ.get("NEXUS_HUB_URL") or cfg.get("hubUrl", DEFAULT_HUB_URL)
+    hub_client = HubClient(base_url=hub_url) if hub_url else None
+    reject_log = RejectLog(cfg.get("rejectsPath", "signal-bot/rejects.jsonl"))
+    pipeline = SignalPipeline(
+        shadow, poster,
+        dedupe_window_ms=dedupe_ms,
+        hub_client=hub_client,
+        reject_log=reject_log,
+        hub_ttl_ms=ttl_ms,
+        log=log,
+    )
 
     tg = TelegramClient(session, api_id, api_hash)
     await tg.connect()
@@ -542,6 +631,7 @@ async def run_async(config_path: str = "signal-bot/config.json") -> None:
     finally:
         task.cancel()
         pipeline.shadow.save()
+        await pipeline.flush_reports()
 
 
 def main() -> None:

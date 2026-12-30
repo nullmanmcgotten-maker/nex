@@ -67,7 +67,7 @@ const hub = createSignalHub({
     return true;
   },
 });
-const hubRoutes = createHubRoutes({ hub });
+const hubRoutes = createHubRoutes({ hub, rejectsFile: path.join(__dirname, 'signal-bot', 'rejects.jsonl') });
 const binancePublic = createBinancePublic();
 const scanner = createScanner({
   dataDir: path.join(__dirname, 'data', 'scanner'),

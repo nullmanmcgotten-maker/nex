@@ -3,6 +3,7 @@
   "apiHash": "",
   "session": "signal-bot/nexus",
   "engineUrl": "http://127.0.0.1:8787",
+  "hubUrl": "http://127.0.0.1:3000",
   "venue": "binance-perp",
   "ttlMinutes": 15,
   "lookbackHours": 24,
@@ -11,6 +12,7 @@
   "concurrency": 8,
   "costR": "0.05",
   "statePath": "signal-bot/state.json",
+  "rejectsPath": "signal-bot/rejects.jsonl",
   "secretsPath": "data/secrets.json",
   "groups": [
     { "id": -1001234567890, "name": "example signals group", "enabled": true }

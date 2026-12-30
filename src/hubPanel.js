@@ -111,6 +111,27 @@
     } catch (_) {}
   }
 
+  async function loadRejectedCalls() {
+    const el = document.getElementById('hubRejects');
+    if (!el) return;
+    try {
+      const out = await hubFetch('/api/hub/telegram-rejects?limit=50');
+      const rows = out.rejects || [];
+      if (!rows.length) {
+        el.innerHTML = '<div style="font-family:var(--mono);font-size:10px;color:var(--muted);padding:6px 0;">No rejected Telegram calls yet.</div>';
+        return;
+      }
+      el.innerHTML = `<div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px;">Telegram calls rejected by the gate (review the reasons; no order was placed):</div>` +
+        rows.map(r => `<div style="font-family:var(--mono);font-size:10px;padding:3px 0;border-bottom:1px solid var(--border2);">
+          <span style="color:var(--red);">${esc(r.reason || 'rejected')}</span>
+          <span style="color:var(--muted);"> · ${esc(r.pair || '?')} ${esc(r.side || '')} · msg ${esc(r.messageId != null ? r.messageId : r.message_id != null ? r.message_id : '?')} · ${new Date(r.at || 0).toLocaleString()}</span>
+          ${r.text ? `<div style="color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">“${esc(r.text)}”</div>` : ''}
+        </div>`).join('');
+    } catch (e) {
+      el.innerHTML = `<div style="font-family:var(--mono);font-size:10px;color:var(--amber);">Reject list unavailable: ${esc(e.message)}</div>`;
+    }
+  }
+
   async function saveHubSource(category, channel, value) {
     try {
       const out = await hubFetch('/api/hub/settings', { method: 'POST', body: { sources: { [category]: { [channel]: !!value } } } });
@@ -142,14 +163,15 @@
         <div class="card" style="padding:14px;margin-bottom:14px;">
           <div class="card-hdr" style="padding:0 0 10px;">
             <span class="card-title">Signal Hub — Server Notifications</span>
-            <button class="btn-sm" onclick="loadHubSignals(); loadHubSettings()">⟳ Refresh</button>
+            <button class="btn-sm" onclick="loadHubSignals(); loadHubSettings(); loadRejectedCalls()">⟳ Refresh</button>
           </div>
           <div id="hubSettings"></div>
           <div id="hubFeed" class="scroll-area" style="max-height:260px;margin-top:8px;"></div>
+          <div id="hubRejects" style="margin-top:10px;"></div>
         </div>`;
       el.dataset.built = '1';
     }
-    await Promise.all([loadHubSettings(), loadHubSignals({ initial: true })]);
+    await Promise.all([loadHubSettings(), loadHubSignals({ initial: true }), loadRejectedCalls()]);
     if (!_hubPolling) {
       _hubPolling = setInterval(async () => {
         const out = await hubFetch('/api/hub/signals?limit=100').catch(() => null);
@@ -163,6 +185,7 @@
           renderHubFeed(sigs);
           if (document.getElementById('tab-tradesignals')?.classList.contains('active')) renderHubFeed(sigs);
         }
+        loadRejectedCalls();
       }, 15000);
     }
   }
@@ -170,6 +193,7 @@
   window.renderHubPanel = renderHubPanel;
   window.loadHubSignals = loadHubSignals;
   window.loadHubSettings = loadHubSettings;
+  window.loadRejectedCalls = loadRejectedCalls;
   window.saveHubSource = saveHubSource;
   window.saveHubCooldown = saveHubCooldown;
   window.sendHubTest = sendHubTest;

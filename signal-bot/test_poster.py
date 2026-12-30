@@ -12,8 +12,10 @@ from gate import tradeable  # noqa: E402
 from parser import parse_message  # noqa: E402
 from poster import (  # noqa: E402
     EngineClient,
+    HubClient,
     PosterError,
     TelegramPoster,
+    build_hub_record,
     build_signal,
     check_loopback,
     engine_symbol,
@@ -183,3 +185,34 @@ class PosterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HubClientTests(unittest.TestCase):
+    def test_build_hub_record_uses_gated_values_and_hub_contract(self):
+        p = parsed()
+        g = tradeable(p)
+        rec = build_hub_record(p, g, sig_id="telegram:-100123:7", now_ms=5000, ttl_ms=1000)
+        self.assertEqual(rec["id"], "telegram:-100123:7")
+        self.assertEqual(rec["type"], "signal")
+        self.assertEqual(rec["source"], "telegram:-100123")
+        self.assertEqual(rec["symbol"], "BTCUSDT")
+        self.assertEqual(rec["side"], "long")
+        self.assertEqual(rec["price"], "65200")
+        self.assertEqual(rec["expiresAt"], 6000)
+        self.assertTrue(any("Stop 64000" in r for r in rec["reasons"]))
+        with self.assertRaises(ValueError):
+            build_hub_record(p, tradeable(parse_message("BTC/USDT LONG Entry: 100 Stop: 105 TP: 130")), sig_id="x")
+
+    def test_hub_client_posts_to_loopback_hub(self):
+        seen = {}
+        def transport(url, record):
+            seen["url"] = url
+            seen["record"] = record
+            return {"ok": True, "accepted": True}
+        hub = HubClient(base_url="http://127.0.0.1:3000/", transport=transport)
+        self.assertEqual(hub.base_url, "http://127.0.0.1:3000")
+        hub.report({"id": "x"})
+        self.assertEqual(seen["url"], "http://127.0.0.1:3000/api/hub/publish")
+        self.assertEqual(seen["record"]["id"], "x")
+        with self.assertRaises(ValueError):
+            HubClient(base_url="http://example.com")

@@ -1,0 +1,38 @@
+diff --git a/src/scanner.js b/src/scanner.js
+index 3c19273..386e1cd 100644
+--- a/src/scanner.js
++++ b/src/scanner.js
+@@ -178,7 +178,12 @@ function createScanner(opts = {}) {
+     let fresh = [];
+     try {
+       // Only pull the most recent candles when we already have history; full load otherwise.
+-      fresh = await binance.klines(symbol, tf, existing.length ? 3 : HISTORY_LIMIT);
++      // Fetch everything since the last cached candle, so a restart or outage leaves no hole.
++      const last = existing[existing.length - 1];
++      const behind = last ? Math.ceil((now() - Number(last.t || last.openTime)) / (TF_MS[tf] || 3_600_000)) + 2 : HISTORY_LIMIT;
++      const limit = Math.min(HISTORY_LIMIT, Math.max(3, behind));
++      fresh = await binance.klines(symbol, tf, limit);
++      if (behind > HISTORY_LIMIT) existing.length = 0;
+     } catch (e) {
+       lastError = e.message;
+       throw e;
+diff --git a/src/signalHub.js b/src/signalHub.js
+index 2f42f18..c5cef30 100644
+--- a/src/signalHub.js
++++ b/src/signalHub.js
+@@ -234,8 +234,13 @@ function createSignalHub(opts = {}) {
+ 
+     const cooldownMs = state.settings.cooldownMs;
+     if (cooldownMs > 0) {
+-      const key = `${record.source}::${record.symbol}`;
+-      const last = state.records.find(r => `${r.source}::${r.symbol}` === key);
++      // Cool down one setup (symbol, timeframe, kind, side), not everything on a coin.
++      const keyOf = r => {
++        const kind = /^(scanner|pattern):/.test(r.id) ? r.id.split(':').slice(0, -1).join(':') : '';
++        return `${r.source}::${r.symbol}::${r.timeframe}::${r.side}::${kind}`;
++      };
++      const key = keyOf(record);
++      const last = state.records.find(r => keyOf(r) === key);
+       if (last && t - last.createdAt < cooldownMs) {
+         return { accepted: false, reason: 'cooldown', record, lastAt: last.createdAt };
+       }

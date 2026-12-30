@@ -95,6 +95,7 @@ function detectIndicatorSignals(candles) {
 function createScanner(opts = {}) {
   const dataDir = path.resolve(opts.dataDir || path.join(__dirname, '..', 'data', 'scanner'));
   const file = path.join(dataDir, 'scanner.json');
+  const stateFile = path.join(dataDir, 'scan-state.json');
   const candleDir = path.join(dataDir, 'candles');
   const hub = opts.hub || null;
   const log = typeof opts.log === 'function' ? opts.log : () => {};
@@ -104,6 +105,9 @@ function createScanner(opts = {}) {
 
   let cfg = defaultConfig();
   const history = new Map(); // `${symbol}:${tf}` -> candles
+  // Last evaluated closed-candle open time per `${symbol}:${tf}` so a restart
+  // or outage resumes at the next candle instead of only checking the newest.
+  const lastScanned = new Map();
   let timer = null;
   let scanning = false;
   let lastScanAt = null;
@@ -133,9 +137,26 @@ function createScanner(opts = {}) {
         };
       }
     } catch (_) { /* fresh */ }
+    try {
+      const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (st && typeof st === 'object' && st.lastScanned && typeof st.lastScanned === 'object') {
+        for (const [k, v] of Object.entries(st.lastScanned)) {
+          if (Number.isFinite(Number(v)) && Number(v) > 0) lastScanned.set(k, Number(v));
+        }
+      }
+    } catch (_) { /* no scan state yet */ }
     for (const c of cfg.coins) {
       for (const tf of c.timeframes) loadCandleFile(c.symbol, tf);
     }
+  }
+
+  function saveScanState() {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmp = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, lastScanned: Object.fromEntries(lastScanned) }), { mode: 0o600 });
+      fs.renameSync(tmp, stateFile);
+    } catch (e) { log('warn', 'scanner scan-state save failed', { err: e.message }); }
   }
 
   function save() {
@@ -178,7 +199,12 @@ function createScanner(opts = {}) {
     let fresh = [];
     try {
       // Only pull the most recent candles when we already have history; full load otherwise.
-      fresh = await binance.klines(symbol, tf, existing.length ? 3 : HISTORY_LIMIT);
+      // Fetch everything since the last cached candle, so a restart or outage leaves no hole.
+      const last = existing[existing.length - 1];
+      const behind = last ? Math.ceil((now() - Number(last.t || last.openTime)) / (TF_MS[tf] || 3_600_000)) + 2 : HISTORY_LIMIT;
+      const limit = Math.min(HISTORY_LIMIT, Math.max(3, behind));
+      fresh = await binance.klines(symbol, tf, limit);
+      if (behind > HISTORY_LIMIT) existing.length = 0;
     } catch (e) {
       lastError = e.message;
       throw e;
@@ -229,9 +255,11 @@ function createScanner(opts = {}) {
     const [removed] = cfg.coins.splice(idx, 1);
     for (const tf of removed.timeframes) {
       history.delete(`${symbol}:${tf}`);
+      lastScanned.delete(`${symbol}:${tf}`);
       try { fs.unlinkSync(candleFile(symbol, tf)); } catch (_) {}
     }
     save();
+    saveScanState();
     return { ok: true, removed: symbol };
   }
 
@@ -255,11 +283,13 @@ function createScanner(opts = {}) {
     for (const old of coin.timeframes) {
       if (!tfs.includes(old)) {
         history.delete(`${symbol}:${old}`);
+        lastScanned.delete(`${symbol}:${old}`);
         try { fs.unlinkSync(candleFile(symbol, old)); } catch (_) {}
       }
     }
     coin.timeframes = tfs;
     save();
+    saveScanState();
     return { ok: true, coin: publicCoins().find(c => c.symbol === symbol) };
   }
 
@@ -278,51 +308,73 @@ function createScanner(opts = {}) {
       catch (e) { results.push({ symbol: coin.symbol, tf, error: e.message }); continue; }
       const closed = closedOnly(candles, now());
       if (closed.length < 22) { results.push({ symbol: coin.symbol, tf, skipped: 'warming_up', bars: closed.length }); continue; }
-      const last = closed[closed.length - 1];
       const tfMs = TF_MS[tf] || 3_600_000;
-      const expiresAt = now() + Math.min(tfMs, 24 * 3_600_000);
-      const price = String(last.c);
-      const normClosed = closed.map(c => ({ t: c.t, o: c.o, h: c.h, l: c.l, c: c.c, v: c.v }));
-      const indicators = detectIndicatorSignals(normClosed);
-      for (const s of indicators) {
-        if (hub) {
-          await hub.publish({
-            id: `scanner:${coin.symbol}:${tf}:${s.kind}:${last.t}`,
-            type: 'signal',
-            source: 'signal-scanner',
-            sourceLabel: `Signal Scanner · ${tf}`,
-            symbol: coin.symbol,
-            side: s.side,
-            timeframe: tf,
-            reasons: [`${s.label}: ${s.detail}`, `Candle close ${last.c}`],
-            price,
-            createdAt: now(),
-            expiresAt,
-          });
+      const key = `${coin.symbol}:${tf}`;
+      const prev = lastScanned.get(key);
+      // First scan after adding a coin: only the newest closed candle, so the
+      // initial 300-bar history load does not emit a burst of old signals.
+      const baseline = !Number.isFinite(prev);
+      const indexes = baseline
+        ? [closed.length - 1]
+        : closed.map((c, i) => (Number(c.t) > prev ? i : -1)).filter(i => i >= 0);
+      if (!indexes.length) continue;
+      const newestClosedT = Number(closed[closed.length - 1].t);
+      for (const i of indexes) {
+        const candle = closed[i];
+        const candleT = Number(candle.t);
+        const isNewest = candleT === newestClosedT;
+        // A closed candle older than the newest one happened while we were not
+        // watching (outage/restart). Record it as MISSED, never as a fresh alert.
+        const missed = !isNewest;
+        const expiresAt = now() + Math.min(tfMs, 24 * 3_600_000);
+        const price = String(candle.c);
+        const slice = closed.slice(0, i + 1).map(c => ({ t: c.t, o: c.o, h: c.h, l: c.l, c: c.c, v: c.v }));
+        const common = missed ? { missed: true, candleTime: candleT } : {};
+        const indicators = detectIndicatorSignals(slice);
+        for (const s of indicators) {
+          if (hub) {
+            await hub.publish({
+              id: `scanner:${coin.symbol}:${tf}:${s.kind}:${candleT}`,
+              type: 'signal',
+              source: 'signal-scanner',
+              sourceLabel: `Signal Scanner · ${tf}`,
+              symbol: coin.symbol,
+              side: s.side,
+              timeframe: tf,
+              reasons: [`${s.label}: ${s.detail}`, `Candle close ${candle.c}`],
+              price,
+              createdAt: now(),
+              expiresAt,
+              ...common,
+            });
+          }
+          results.push({ symbol: coin.symbol, tf, kind: s.kind, side: s.side, candleTime: candleT, missed });
         }
-        results.push({ symbol: coin.symbol, tf, kind: s.kind, side: s.side });
-      }
-      const patterns = detectPatterns(normClosed.slice(-60));
-      for (const p of patterns) {
-        const side = p.type === 'bullish' ? 'long' : p.type === 'bearish' ? 'short' : null;
-        if (!side) continue;
-        if (hub) {
-          await hub.publish({
-            id: `pattern:${coin.symbol}:${tf}:${p.pattern.replace(/\s+/g, '_')}:${last.t}`,
-            type: 'signal',
-            source: 'pattern-scanner',
-            sourceLabel: `Pattern Scanner · ${tf}`,
-            symbol: coin.symbol,
-            side,
-            timeframe: tf,
-            reasons: [`${p.pattern} (${p.confidence})`, p.desc],
-            price,
-            createdAt: now(),
-            expiresAt,
-          });
+        const patterns = detectPatterns(slice.slice(-60));
+        for (const p of patterns) {
+          const side = p.type === 'bullish' ? 'long' : p.type === 'bearish' ? 'short' : null;
+          if (!side) continue;
+          if (hub) {
+            await hub.publish({
+              id: `pattern:${coin.symbol}:${tf}:${p.pattern.replace(/\s+/g, '_')}:${candleT}`,
+              type: 'signal',
+              source: 'pattern-scanner',
+              sourceLabel: `Pattern Scanner · ${tf}`,
+              symbol: coin.symbol,
+              side,
+              timeframe: tf,
+              reasons: [`${p.pattern} (${p.confidence})`, p.desc],
+              price,
+              createdAt: now(),
+              expiresAt,
+              ...common,
+            });
+          }
+          results.push({ symbol: coin.symbol, tf, pattern: p.pattern, side, candleTime: candleT, missed });
         }
-        results.push({ symbol: coin.symbol, tf, pattern: p.pattern, side });
       }
+      lastScanned.set(key, newestClosedT);
+      saveScanState();
     }
     return results;
   }
