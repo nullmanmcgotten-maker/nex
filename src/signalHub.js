@@ -145,6 +145,7 @@ function createSignalHub(opts = {}) {
   const file = path.join(dataDir, 'hub.json');
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const notify = typeof opts.notify === 'function' ? opts.notify : null;
+  const onPublish = typeof opts.onPublish === 'function' ? opts.onPublish : null;
   const log = typeof opts.log === 'function' ? opts.log : () => {};
 
   let state = { version: 1, settings: defaultSettings(), records: [], seen: {} };
@@ -250,6 +251,11 @@ function createSignalHub(opts = {}) {
     state.seen[record.id] = t;
     pruneSeen();
     save();
+
+    // Server-side subscribers (e.g. timed sessions) see every accepted record.
+    if (onPublish) {
+      try { Promise.resolve(onPublish({ ...record })).catch(() => {}); } catch (_) {}
+    }
 
     if (ch.telegram && notify) {
       try {

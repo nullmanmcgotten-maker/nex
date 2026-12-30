@@ -21,6 +21,10 @@ const { createPerpSignalSource } = require('./src/perpSignals');
 const { createPlanStore } = require('./src/planStore');
 const { createPlanRoutes } = require('./src/planRoutes');
 const { createTelegramApprovals } = require('./src/telegramApprovals');
+const { createSessionStore } = require('./src/sessionStore');
+const { createSessionRoutes } = require('./src/sessionRoutes');
+const { createReminderStore } = require('./src/reminderStore');
+const { createReminderRoutes } = require('./src/reminderRoutes');
 const research = createResearch({ dataDir: path.join(__dirname, 'data') });
 // The Rust engine owns order execution (engine/, 127.0.0.1:8787). Node only
 // proxies status/signals/approvals/kill/modes to it; the shared secret stays
@@ -32,12 +36,29 @@ try { engineClient = createEngineClient(); } catch (e) {
   engineClient = createEngineClient({ baseUrl: DEFAULT_BASE_URL });
 }
 const engineRoutes = createEngineRoutes({ client: engineClient });
+const telegramNotify = async (text, opts) => {
+  const token = research.vault.get('telegram.botToken', 'TELEGRAM_BOT_TOKEN');
+  const chat = research.vault.get('telegram.chatId', 'TELEGRAM_CHAT_ID');
+  if (!token || !chat) return false;
+  await research.sendTelegram(text, opts);
+  return true;
+};
+const getCandlesForSession = async (symbol, tf) => {
+  const out = await scanner.candlesForSearch({ symbol, tf, limit: 300 });
+  if (!out || !out.ok) throw new Error((out && out.error) || 'could not load candles');
+  return out.candles;
+};
+const getPriceForSession = async (symbol) => (await binancePublic.price(symbol)).price;
 
-// Phase 1: unified server-side signal hub. All sources publish here and the
+// Phase 1: unified server-side signal hub. Phase 5 sessions subscribe below. All sources publish here and the
 // hub fans out to in-app, browser push and Telegram with per-source toggles.
+let sessions = null;
 const hub = createSignalHub({
   dataDir: path.join(__dirname, 'data', 'hub'),
   log: (level, msg, meta) => console.log(`[hub] ${msg}`, meta ? JSON.stringify(meta) : ''),
+  onPublish: (record) => {
+    if (sessions) return sessions.onRecord(record).catch(() => {});
+  },
   notify: async (record, text) => {
     const token = research.vault.get('telegram.botToken', 'TELEGRAM_BOT_TOKEN');
     const chat = research.vault.get('telegram.chatId', 'TELEGRAM_CHAT_ID');
@@ -61,6 +82,104 @@ const perpSignalSource = createPerpSignalSource({
   symbols: () => scanner.getConfig().coins.filter(c => !c.paused).map(c => c.symbol),
   log: (level, msg, meta) => console.log(`[trade-signals] ${msg}`, meta ? JSON.stringify(meta) : ''),
 });
+// Phase 6: server-side events + reminders (fires with the browser closed).
+const reminders = createReminderStore({
+  dataDir: path.join(__dirname, 'data', 'reminders'),
+  notify: (text) => telegramNotify(text),
+  log: (level, msg, meta) => console.log(`[reminders] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+async function syncReminderEvents() {
+  const out = { calendar: 0, crypto: 0, errors: [] };
+  try {
+    const cal = await research.getCalendar('background');
+    if (cal && Array.isArray(cal.events)) {
+      const r = reminders.ingestCalendar(cal.events);
+      out.calendar = (r.added || 0) + (r.updated || 0);
+    }
+  } catch (e) { out.errors.push(`calendar: ${e && e.message ? e.message : e}`); }
+  try {
+    const ce = await research.getCryptoEvents('background');
+    if (ce && Array.isArray(ce.events)) {
+      const r = reminders.ingestCryptoEvents(ce.events);
+      out.crypto = (r.added || 0) + (r.updated || 0);
+    }
+  } catch (e) { if (!e.noKey) out.errors.push(`crypto: ${e && e.message ? e.message : e}`); }
+  try { reminders.recordSync(out); } catch (_) {}
+  return out;
+}
+
+const lab = createLabApi({ forexHistory: (q) => research.getForexHistory(q), engineClient, hub });
+
+// Phase 5/6 auto-mode gate: a passing backtest with fees on unseen data, then paper trading.
+function normStrategyName(v) {
+  return String(v || '').trim().toLowerCase().replace(/\\/g, '/').replace(/^.*\//, '').replace(/\.(py|json)$/i, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+async function autoEligibility(input) {
+  const cfg = input && typeof input === 'object' ? input : { strategy: input };
+  const raw = String(cfg.strategy || '').trim();
+  if (!raw) return { ok: false, reason: 'strategy is required' };
+  const clean = raw.replace(/^(strategy:|lab:)/i, '');
+  const key = normStrategyName(clean);
+  let entry = null;
+  try {
+    const list = lab.library.list();
+    entry = list.find(e => String(e.id).toLowerCase() === clean.toLowerCase()
+      || normStrategyName(e.id) === key || normStrategyName(e.name) === key) || null;
+  } catch (_) {}
+  if (!entry) {
+    return { ok: false, reason: `"${raw}" has no Strategy Lab backtest — pattern/scanner/manual sources need a Lab strategy that passed a backtest with fees on unseen data, then paper trading, before auto mode` };
+  }
+  let backtest = null, backtestFail = 'no completed backtest with fees on unseen data — run one in Strategy Lab first';
+  try {
+    const runs = lab.runner.listRuns().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    for (const r of runs) {
+      if (r.status !== 'done' && r.status !== 'failed') continue;
+      const full = lab.runner.getRun(r.id);
+      if (!full || !Array.isArray(full.results)) continue;
+      const res = full.results.find(x => x.strategyId === entry.id && !x.error);
+      if (!res) continue;
+      const reqRun = (full.request && full.request.run) || {};
+      const feePct = reqRun.feePct != null ? Number(reqRun.feePct) : 0.05;
+      if (!(feePct > 0)) { backtestFail = 'backtest was run with zero fees — rerun with fees'; continue; }
+      const val = res.validation || {};
+      if (val.lookahead && val.lookahead.ok === false) { backtestFail = 'backtest failed the no-lookahead check'; continue; }
+      const checks = Array.isArray(val.checks) ? val.checks : [];
+      const oosCheck = checks.find(c => /out-of-sample/i.test(c.name || ''));
+      const feeCheck = checks.find(c => /double costs/i.test(c.name || ''));
+      const oos = val.oos;
+      const feeStress = val.feeStress;
+      const oosOk = oos && oos.test && Number(oos.test.trades) >= 10 && Number(oos.test.totalReturnPct) > 0 && (!oosCheck || oosCheck.pass === true);
+      const feeOk = feeStress && Number(feeStress.totalReturnPct) > 0 && (!feeCheck || feeCheck.pass === true);
+      if (!oosOk || !feeOk) {
+        backtestFail = 'newest backtest did not pass with fees on unseen data (need positive out-of-sample period and positive result with doubled costs)';
+        continue;
+      }
+      backtest = {
+        runId: r.id, createdAt: r.createdAt, feePct, grade: val.grade || null,
+        oosReturnPct: oos.test.totalReturnPct, oosTrades: oos.test.trades,
+        feeStressReturnPct: feeStress.totalReturnPct,
+      };
+      break;
+    }
+  } catch (e) { backtestFail = `backtest check failed: ${e && e.message ? e.message : e}`; }
+  if (!backtest) return { ok: false, reason: backtestFail };
+  let paper = null;
+  try {
+    const accounts = lab.paper.list().filter(a => a.strategyId === entry.id);
+    for (const a of accounts) {
+      const full = lab.paper.get(a.id);
+      if (!full || !full.snapshot) continue;
+      const summary = full.snapshot.summary || {};
+      if (Number(summary.trades) >= 1) {
+        paper = { accountId: a.id, name: a.name, trades: Number(summary.trades), returnPct: full.snapshot.returnPct, lastBar: full.lastBar || null };
+        break;
+      }
+    }
+  } catch (e) { /* handled below */ }
+  if (!paper) return { ok: false, reason: 'backtest passed, but paper trading evidence is missing — run a paper account for this strategy until it has at least one trade' };
+  return { ok: true, strategyId: entry.id, strategyName: entry.name, backtest, paper };
+}
+
 // Phase 3: entry plans + owner-only Telegram approval buttons. Plans never
 // place orders; only an explicit approve() sends the plan id to the engine.
 const plans = createPlanStore({
@@ -73,6 +192,7 @@ const plans = createPlanStore({
 });
 const planRoutes = createPlanRoutes({
   plans,
+  tradeGuard: (at) => reminders.tradeGuard(at),
   getCandles: async (symbol, tf) => {
     const out = await scanner.candlesForSearch({ symbol, tf, limit: 300 });
     if (!out || !out.ok) throw new Error((out && out.error) || 'could not load candles');
@@ -90,13 +210,39 @@ const telegramApprovals = createTelegramApprovals({
   ],
   log: (level, msg, meta) => console.log(`[approvals] ${msg}`, meta ? JSON.stringify(meta) : ''),
 });
+// Phase 5: timed sessions (server-side timer/limits; browser closed).
+sessions = createSessionStore({
+  dataDir: path.join(__dirname, 'data', 'sessions'),
+  plans,
+  engine: engineClient,
+  getCandles: (symbol, tf) => getCandlesForSession(symbol, tf),
+  priceProvider: (symbol) => getPriceForSession(symbol),
+  autoEligibility,
+  tradeGuard: (at) => reminders.tradeGuard(at),
+  notify: (text) => telegramNotify(text),
+  log: (level, msg, meta) => console.log(`[sessions] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+const sessionRoutes = createSessionRoutes({
+  sessions,
+  log: (level, msg, meta) => console.log(`[sessions] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+const reminderRoutes = createReminderRoutes({
+  reminders,
+  syncEvents: syncReminderEvents,
+  log: (level, msg, meta) => console.log(`[reminders] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+let reminderSyncTimer = null;
 if (process.env.NEXUS_DISABLE_BACKGROUND !== '1') {
   scanner.start();
   perpSignalSource.start(60_000);
   telegramApprovals.start();
+  sessions.startScheduler(5000);
+  reminders.startScheduler(15_000);
+  syncReminderEvents().catch(() => {});
+  reminderSyncTimer = setInterval(() => { syncReminderEvents().catch(() => {}); }, 15 * 60_000);
+  if (reminderSyncTimer.unref) reminderSyncTimer.unref();
+  lab.startScheduler();
 }
-const lab = createLabApi({ forexHistory: (q) => research.getForexHistory(q), engineClient, hub });
-lab.startScheduler();
 
 const PORT = process.env.PORT && isNaN(Number(process.env.PORT)) ? process.env.PORT : (Number(process.env.PORT) || 3000);   // env PORT lets hosts (Passenger, PM2, Docker) choose
 const ROOT = __dirname;
@@ -536,6 +682,8 @@ const server = http.createServer((req, res) => {
     if (p.startsWith('/api/scanner/')) return scannerRoutes.handle(req, res, p); // loopback-only; see src/scannerRoutes.js
     if (p.startsWith('/api/engine/')) return engineRoutes.handle(req, res, p);  // loopback-only; see src/engineRoutes.js
     if (p === '/api/plans' || p.startsWith('/api/plans/') || p.startsWith('/api/approve/') || p.startsWith('/api/reject/')) return planRoutes.handle(req, res, p); // loopback-only; see src/planRoutes.js
+    if (p === '/api/sessions' || p.startsWith('/api/sessions/')) return sessionRoutes.handle(req, res, p); // loopback-only; see src/sessionRoutes.js
+    if (p === '/api/reminders' || p.startsWith('/api/reminders/')) return reminderRoutes.handle(req, res, p); // loopback-only; see src/reminderRoutes.js
 
     const user = auth.attachUser(req); // null if not logged in / session expired
 
@@ -575,7 +723,13 @@ process.on('unhandledRejection', (err) => {
 });
 
 function shutdown() {
-  try { scanner.stop(); perpSignalSource.stop(); telegramApprovals.stop(); } catch (_) {}
+  try {
+    scanner.stop(); perpSignalSource.stop(); telegramApprovals.stop();
+    if (lab && typeof lab.stopScheduler === 'function') lab.stopScheduler();
+    if (sessions) sessions.stopScheduler();
+    reminders.stopScheduler();
+    if (reminderSyncTimer) clearInterval(reminderSyncTimer);
+  } catch (_) {}
   signalEngine.stop().finally(() => process.exit(0));
 }
 process.on('SIGINT', shutdown);

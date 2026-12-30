@@ -86,6 +86,7 @@ function createLabApi(opts = {}) {
   }
   let paperTimer = null;
   const startScheduler = () => { if (paperTimer) return; paperTimer = setInterval(() => { paperPass().catch(() => {}); }, 30e3); if (paperTimer.unref) paperTimer.unref(); };
+  const stopScheduler = () => { if (paperTimer) { clearInterval(paperTimer); paperTimer = null; } };
 
   function send(res, code, body) {
     if (res.headersSent || res.writableEnded) return;
@@ -233,6 +234,6 @@ function createLabApi(opts = {}) {
       return send(res, e.code === 413 || e.code === 400 ? e.code : 500, { error: e.message || 'Lab error' });
     }
   }
-  return { handle, store, library, runner, sweeper, paper, live, engineBridge, startScheduler };
+  return { handle, store, library, runner, sweeper, paper, live, engineBridge, startScheduler, stopScheduler };
 }
 module.exports = { createLabApi };

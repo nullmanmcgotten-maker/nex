@@ -94,8 +94,17 @@ function errorStatus(result) {
   return 400;
 }
 
-function createPlanRoutes({ plans, getCandles, log } = {}) {
+function createPlanRoutes({ plans, getCandles, tradeGuard, log } = {}) {
   if (!plans) throw new Error('createPlanRoutes needs plans');
+  const guardEvents = typeof tradeGuard === 'function' ? tradeGuard : null;
+  async function eventBlock(ctx) {
+    if (!guardEvents) return null;
+    try {
+      const g = await guardEvents(Date.now(), ctx);
+      if (g && g.blocked) return { ok: false, code: 'high_impact_event', error: g.reason || 'blocked around a high-impact event', guard: g };
+    } catch (_) { /* guard failures never block trading */ }
+    return null;
+  }
 
   async function handle(req, res, p) {
     const denied = guard(req);
@@ -118,6 +127,8 @@ function createPlanRoutes({ plans, getCandles, log } = {}) {
           const body = await readBody(req);
           const signal = signalFromBody(body);
           let candles = Array.isArray(body.candles) ? body.candles : null;
+          const blocked = await eventBlock({ action: 'create_plan', symbol: signal.symbol, side: signal.side });
+          if (blocked) return send(res, 409, blocked);
           if (!candles) {
             if (typeof getCandles !== 'function') return send(res, 400, { ok: false, code: 'no_candles', error: 'candles are required' });
             const tf = body.candlesTf || body.candlesTimeframe || body.timeframe || signal.timeframe || '1h';
@@ -157,6 +168,9 @@ function createPlanRoutes({ plans, getCandles, log } = {}) {
         const id = decodeId(mApprove[1]);
         if (!id) return send(res, 400, { error: 'Invalid plan id' });
         const body = await readBody(req);
+        const existing = plans.get(id);
+        const blocked = await eventBlock({ action: 'approve_plan', symbol: existing && existing.symbol, side: existing && existing.side });
+        if (blocked) return send(res, 409, blocked);
         const out = await plans.approve(id, {
           confirmPriceMove: body.confirmPriceMove === true,
           source: body.source === 'telegram' ? 'telegram' : 'dashboard',

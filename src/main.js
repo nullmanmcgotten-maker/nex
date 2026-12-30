@@ -128,7 +128,7 @@ function initEnvWorkspace() {
     if (activeTab === 'expert' && typeof renderExpertTools === 'function') renderExpertTools();
     if (activeTab === 'macro' && typeof renderMacroDashboard === 'function') renderMacroDashboard();
     if (activeTab === 'lab' && typeof labOnShow === 'function') labOnShow();
-    if (activeTab === 'tradesignals') { if (typeof window.renderEnginePanel === 'function') window.renderEnginePanel(); if (typeof window.renderPlanPanel === 'function') window.renderPlanPanel(); }
+    if (activeTab === 'tradesignals') { if (typeof window.renderEnginePanel === 'function') window.renderEnginePanel(); if (typeof window.renderPlanPanel === 'function') window.renderPlanPanel(); if (typeof window.renderSessionPanel === 'function') window.renderSessionPanel(); }
     // 3. Kick the live feeds for the newly selected environment
     if (env === 'forex') {
       if (typeof fetchLiveForex === 'function') fetchLiveForex();
@@ -213,7 +213,7 @@ function initTabs() {
       if (btn.dataset.group) {
         try { localStorage.setItem('nexus_lastTab_'+btn.dataset.group, btn.dataset.tab); } catch(e) {}
       }
-      if (btn.dataset.tab==='calendar')  fetchEconomicCalendar();
+      if (btn.dataset.tab==='calendar')  { fetchEconomicCalendar(); if (typeof window.renderReminderPanel === 'function') window.renderReminderPanel(); }
       if (btn.dataset.tab==='analytics') { renderAnalytics(); renderJournal(); renderScannerAlerts(); renderAdvancedRisk(); renderCorrelationMatrix(); }
       if (btn.dataset.tab==='themes')      renderThemePanel();
       if (btn.dataset.tab==='settings')    renderSettingsTab();
@@ -232,7 +232,7 @@ function initTabs() {
       if (btn.dataset.tab==='perps') renderPerpAlertHistory();
       if (btn.dataset.tab==='perps') { updateSignalTrackOutcomes(); renderSignalTrackRecord(); renderNewListingsPanel(); }
       if (btn.dataset.tab==='dexscreen' && !_dexResults.length) loadDexScreener();
-      if (btn.dataset.tab==='tradesignals') { if (typeof window.renderEnginePanel === 'function') window.renderEnginePanel(); if (typeof window.renderPlanPanel === 'function') window.renderPlanPanel(); if (typeof window.renderHubPanel === 'function') window.renderHubPanel(); renderTradeSignalsTab(); renderTelegramSignalsPanel(); if (!_tgSignals.length) loadTelegramSignals(); }
+      if (btn.dataset.tab==='tradesignals') { if (typeof window.renderEnginePanel === 'function') window.renderEnginePanel(); if (typeof window.renderPlanPanel === 'function') window.renderPlanPanel(); if (typeof window.renderSessionPanel === 'function') window.renderSessionPanel(); if (typeof window.renderHubPanel === 'function') window.renderHubPanel(); renderTradeSignalsTab(); renderTelegramSignalsPanel(); if (!_tgSignals.length) loadTelegramSignals(); }
       if (btn.dataset.tab==='scanner') { if (typeof window.renderScannerPanel === 'function') window.renderScannerPanel(); if (typeof window.loadHubSignals === 'function') window.loadHubSignals({ initial: true }); }
       if (btn.dataset.tab==='alpha')        renderAlphaFeedsTab();
       if (btn.dataset.tab==='lab' && window.labOnShow) labOnShow();
