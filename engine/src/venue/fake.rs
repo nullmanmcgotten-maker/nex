@@ -33,7 +33,9 @@ pub struct FakeInner {
     pub closed: Vec<String>,
     pub entry_mode: EntryMode,
     pub protection_error: Option<String>,
+    pub protection_ambiguous: bool,
     pub stop_error: Option<String>,
+    pub stop_ambiguous: bool,
     pub take_profit_error: Option<String>,
     pub protective_orders: Vec<ProtectiveOrder>,
     pub close_error: Option<String>,
@@ -83,7 +85,9 @@ impl FakeVenue {
                 closed: Vec::new(),
                 entry_mode: EntryMode::Fill,
                 protection_error: None,
+                protection_ambiguous: false,
                 stop_error: None,
+                stop_ambiguous: false,
                 take_profit_error: None,
                 protective_orders: Vec::new(),
                 close_error: None,
@@ -104,11 +108,17 @@ impl FakeVenue {
     pub fn set_protection_error(&self, err: Option<String>) {
         self.inner.lock().unwrap().protection_error = err;
     }
+    pub fn set_protection_ambiguous(&self, ambiguous: bool) {
+        self.inner.lock().unwrap().protection_ambiguous = ambiguous;
+    }
     pub fn set_close_error(&self, err: Option<String>) {
         self.inner.lock().unwrap().close_error = err;
     }
     pub fn set_stop_error(&self, err: Option<String>) {
         self.inner.lock().unwrap().stop_error = err;
+    }
+    pub fn set_stop_ambiguous(&self, ambiguous: bool) {
+        self.inner.lock().unwrap().stop_ambiguous = ambiguous;
     }
     pub fn set_take_profit_error(&self, err: Option<String>) {
         self.inner.lock().unwrap().take_profit_error = err;
@@ -329,6 +339,9 @@ impl Venue for FakeVenue {
         g.protection_calls += 1;
         g.protection_attempts.push(pos.clone());
         if let Some(e) = &g.protection_error {
+            if g.protection_ambiguous {
+                return Err(VenueError::Network(e.clone()));
+            }
             return Err(VenueError::ProtectionFailed(e.clone()));
         }
         g.protections.push(pos.clone());
@@ -360,6 +373,9 @@ impl Venue for FakeVenue {
     async fn place_stop(&self, order: &ProtectiveOrder) -> Result<(), VenueError> {
         let mut g = self.inner.lock().unwrap();
         if let Some(e) = &g.stop_error {
+            if g.stop_ambiguous {
+                return Err(VenueError::Network(e.clone()));
+            }
             return Err(VenueError::ProtectionFailed(e.clone()));
         }
         g.protective_orders.push(order.clone());

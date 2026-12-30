@@ -144,6 +144,11 @@ function createEngineClient(opts = {}) {
     status() { return request('GET', '/status'); },
     submitSignal(signal) { return request('POST', '/signals', signal); },
     submitManualSignal(signal) { return request('POST', '/signals', signal, { auth: 'manual' }); },
+    previewSignal(signal) {
+      const source = signal && signal.source != null ? String(signal.source) : '';
+      const isManual = source === 'manual' || source.startsWith('manual:');
+      return request('POST', '/preview', signal, { auth: isManual ? 'manual' : 'engine' });
+    },
     approve(id) { return request('POST', `/approve/${encodeURIComponent(String(id))}`); },
     kill(reason) { return request('POST', '/kill', reason ? { reason: String(reason) } : {}); },
     getModes() { return request('GET', '/modes'); },

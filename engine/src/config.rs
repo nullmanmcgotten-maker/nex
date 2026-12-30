@@ -19,6 +19,8 @@ fn default_kill() -> String { "data/engine/KILL".into() }
 fn default_db() -> String { "data/engine/engine.db".into() }
 fn default_interval() -> u64 { 5_000 }
 fn small_factor() -> Decimal { d("0.25") }
+fn default_fee_rate() -> Decimal { d("0.0005") }
+fn default_slippage_rate() -> Decimal { d("0.0005") }
 fn yes() -> bool { true }
 fn ws_tf() -> String { "1m".into() }
 
@@ -42,6 +44,12 @@ pub struct EngineConfig {
     pub modes: HashMap<String, Mode>,
     #[serde(default = "small_factor", with = "crate::signal::dec_str")]
     pub auto_small_factor: Decimal,
+    /// Per-side taker fee rate used for break-even and cost-aware exits.
+    #[serde(default = "default_fee_rate", alias = "feeRate", with = "crate::signal::dec_str")]
+    pub fee_rate: Decimal,
+    /// Per-side slippage assumption used for break-even and cost-aware exits.
+    #[serde(default = "default_slippage_rate", alias = "slippageRate", with = "crate::signal::dec_str")]
+    pub slippage_rate: Decimal,
     #[serde(default = "default_interval")]
     pub reconcile_interval_ms: u64,
     #[serde(default = "default_interval")]
@@ -73,6 +81,8 @@ impl Default for EngineConfig {
             risk: RiskConfig::default(),
             modes: HashMap::new(),
             auto_small_factor: small_factor(),
+            fee_rate: default_fee_rate(),
+            slippage_rate: default_slippage_rate(),
             reconcile_interval_ms: default_interval(),
             risk_interval_ms: default_interval(),
             addr: default_addr(),
@@ -130,9 +140,14 @@ mod tests {
     }
 
     #[test]
-    fn default_config_is_loopback_only() {
+    fn default_config_is_loopback_only_with_safe_risk_and_cost_defaults() {
         let cfg = EngineConfig::default();
         assert!(cfg.addr.starts_with("127.0.0.1:"));
         assert_eq!(cfg.risk.max_leverage, d("2"));
+        assert_eq!(cfg.risk.risk_pct, d("0.25"));
+        assert_eq!(cfg.risk.max_open, 1);
+        assert_eq!(cfg.risk.max_daily_loss_pct, d("2"));
+        assert_eq!(cfg.fee_rate, d("0.0005"));
+        assert_eq!(cfg.slippage_rate, d("0.0005"));
     }
 }

@@ -48,7 +48,16 @@ function mockRes() {
 function setup(opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-planroutes-'));
   const submitted = [];
+  const previewed = [];
   const engine = opts.engine || {
+    async previewSignal(sig) {
+      previewed.push(sig);
+      return {
+        id: sig.id, source: sig.source, symbol: sig.symbol, mode: 'auto', will_send: true, ok: true,
+        qty: '0.4', notional_usd: '40', risk_usd: '5', entry_ref: '116', stop_distance: '10',
+        equity: '1000', risk_pct: '0.5', leverage: '0.04', code: null, reason: null, rule: null,
+      };
+    },
     async submitSignal(sig) { submitted.push(sig); return { id: sig.id, status: 'PROTECTED', reason: null, qty: '0.4', duplicate: false }; },
     async submitManualSignal(sig) { submitted.push({ ...sig, manual: true }); return { id: sig.id, status: 'PROTECTED', reason: null, qty: '0.4', duplicate: false }; },
     async approve(id) { return { id, status: 'PROTECTED' }; },
@@ -69,7 +78,7 @@ function setup(opts = {}) {
     await routes.handle(req, res, p);
     return res;
   };
-  return { plans, submitted, call, dir };
+  return { plans, submitted, previewed, call, dir };
 }
 
 const CREATE_BODY = {
@@ -222,6 +231,40 @@ test('expired plan approve returns 409 and method/route errors are handled', asy
   assert.equal(bad.statusCode, 404);
   const badJson = await call({ method: 'POST', url: '/api/plans', headers: { 'x-nexus-settings': '1' }, body: '{broken' });
   assert.equal(badJson.statusCode, 400);
+});
+
+test('POST /api/plans/:id/preview refreshes engine preview and validates route/method', async () => {
+  const { call, previewed } = setup();
+  const created = (await call({
+    method: 'POST', url: '/api/plans', headers: { 'x-nexus-settings': '1' }, body: CREATE_BODY,
+  })).json();
+  assert.equal(created.plan.enginePreview.ok, true);
+  assert.equal(created.plan.enginePreview.qty, '0.4');
+  const before = previewed.length;
+  let res = await call({
+    method: 'POST', url: `/api/plans/${created.plan.id}/preview`,
+    headers: { 'x-nexus-settings': '1' }, body: {},
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().ok, true);
+  assert.equal(res.json().plan.enginePreview.qty, '0.4');
+  assert.equal(previewed.length, before + 1);
+
+  res = await call({
+    method: 'POST', url: `/api/plans/${created.plan.id}/preview`, body: {},
+  });
+  assert.equal(res.statusCode, 403, 'missing settings header blocks write');
+  res = await call({
+    method: 'GET', url: `/api/plans/${created.plan.id}/preview`,
+    headers: { 'x-nexus-settings': '1' },
+  });
+  assert.equal(res.statusCode, 405, 'preview route only allows POST');
+
+  const missing = await call({
+    method: 'POST', url: '/api/plans/nope/preview',
+    headers: { 'x-nexus-settings': '1' }, body: {},
+  });
+  assert.equal(missing.statusCode, 404);
 });
 
 test('collectSettings and signalFromBody accept top-level or nested form', () => {

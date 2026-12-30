@@ -32,10 +32,21 @@ const settings = {
   feeRate: 0.0002, slippageRate: 0.0001, expirySeconds: 300,
 };
 
-function fakeEngine(outcome) {
+function fakeEngine(outcome, previewOutcome) {
   const calls = [];
+  const previews = [];
   return {
     calls,
+    previews,
+    async previewSignal(sig) {
+      previews.push(sig);
+      const base = {
+        id: sig.id, source: sig.source, symbol: sig.symbol, mode: 'auto', will_send: true, ok: true,
+        qty: '0.4', notional_usd: '40', risk_usd: '5', entry_ref: '116', stop_distance: '10',
+        equity: '1000', risk_pct: '0.5', leverage: '0.04', code: null, reason: null, rule: null,
+      };
+      return typeof previewOutcome === 'function' ? previewOutcome(sig, base) : { ...base, ...(previewOutcome || {}) };
+    },
     async submitSignal(sig) {
       calls.push({ kind: 'engine', sig });
       await new Promise(r => setTimeout(r, 5));
@@ -315,4 +326,74 @@ test('sweepExpired expires old pending plans and leaves actioned ones alone', as
   assert.equal(store.get(a.plan.id).status, 'expired');
   assert.equal(store.get(b.plan.id).status, 'rejected');
   assert.equal(store.sweepExpired(), false);
+});
+
+
+test('approval card shows engine sizing preview and approval uses fresh preview without sending qty', async () => {
+  const dir = tmpDir();
+  const notes = [];
+  let preview = {
+    mode: 'approve_each', will_send: true, ok: true,
+    qty: '0.25', notional_usd: '25', risk_usd: '2.5', risk_pct: '0.25', leverage: '0.02',
+    equity: '1000', entry_ref: '116', stop_distance: '10', code: null, reason: null,
+  };
+  const engine = fakeEngine(undefined, () => preview);
+  const store = createPlanStore({
+    dataDir: dir, engine, now: () => 1700000000000,
+    notify: async (text, opts) => { notes.push({ text, opts }); return { messageId: 55 }; },
+  });
+  const created = await store.createPlan({ signal: signal(), candles: ramp(), settings });
+  assert.equal(created.ok, true, created.error);
+  assert.equal(created.plan.enginePreview.ok, true);
+  assert.equal(created.plan.enginePreview.qty, '0.25');
+  assert.equal(created.plan.enginePreview.risk_usd, '2.5');
+  assert.match(notes[0].text, /Engine sizing: Qty 0\.25/);
+  assert.match(notes[0].text, /Risk 2\.5 \(0\.25%\)/);
+  assert.match(notes[0].text, /Engine mode: <b>APPROVE_EACH<\/b> — approval will send an order/);
+  assert.equal(engine.previews[0].id, created.plan.id);
+
+  preview = { ...preview, qty: '0.2', risk_usd: '2.0' };
+  const refreshed = await store.refreshPreview(created.plan.id);
+  assert.equal(refreshed.ok, true);
+  assert.equal(refreshed.plan.enginePreview.qty, '0.2');
+  assert.equal(store.get(created.plan.id).enginePreview.qty, '0.2');
+
+  preview = { ...preview, qty: '0.21' };
+  const beforeApprove = engine.previews.length;
+  const out = await store.approve(created.plan.id);
+  assert.equal(out.ok, true, out.error);
+  assert.equal(engine.previews.length, beforeApprove + 1, 'approve refreshes the engine preview');
+  assert.equal(engine.calls[0].sig.qty, undefined, 'approval sends levels only; the engine sizes the order');
+  const finalPlan = store.get(created.plan.id);
+  assert.equal(finalPlan.enginePreview.qty, '0.21');
+  assert.equal(finalPlan.submittedQty, '0.4');
+  assert.match(store.formatPlanCard(finalPlan), /Engine submitted qty: <b>0\.4<\/b>/);
+});
+
+test('approval card warns when engine source is shadow/paper and shows engine rejection', async () => {
+  const dir = tmpDir();
+  const notes = [];
+  const engine = fakeEngine(undefined, (sig, base) => sig.id && base && {
+    ...base, mode: 'shadow', will_send: false, ok: true, qty: '0.5', risk_usd: '1.25', risk_pct: '0.125',
+  });
+  const store = createPlanStore({
+    dataDir: dir, engine, now: () => 1700000000000,
+    notify: async (text, opts) => { notes.push({ text, opts }); return { messageId: 56 }; },
+  });
+  const created = await store.createPlan({ signal: signal({ id: 'sig-shadow' }), candles: ramp(), settings });
+  assert.equal(created.plan.enginePreview.mode, 'shadow');
+  assert.match(notes[0].text, /approving records the plan but sends NO order/);
+
+  const rejEngine = fakeEngine(undefined, () => ({
+    mode: 'auto', will_send: true, ok: false, qty: null, notional_usd: null, risk_usd: null,
+    risk_pct: null, leverage: null, equity: null, code: 'max_open', reason: 'max open trades reached', rule: 5,
+  }));
+  const store2 = createPlanStore({ dataDir: dir, engine: rejEngine, now: () => 1700000000000 });
+  const rej = await store2.createPlan({ signal: signal({ id: 'sig-rej' }), candles: ramp(), settings });
+  assert.equal(rej.plan.enginePreview.ok, false);
+  assert.equal(rej.plan.enginePreview.code, 'max_open');
+  const card = store2.formatPlanCard(rej.plan);
+  assert.match(card, /Engine preview: AUTO · max_open/);
+  assert.match(card, /max open trades reached/);
+  assert.match(card, /Planner estimate: Qty/);
 });

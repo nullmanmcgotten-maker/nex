@@ -27,6 +27,7 @@ pub fn router(engine: Arc<Engine>, secret: String, manual_secret: String) -> Rou
     Router::new()
         .route("/health", get(health))
         .route("/signals", post(post_signal))
+        .route("/preview", post(preview))
         .route("/approve/{id}", post(approve))
         .route("/status", get(status))
         .route("/kill", post(kill))
@@ -115,6 +116,23 @@ async fn post_signal(
         return unauthorized();
     }
     match state.engine.submit_signal(signal).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn preview(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(signal): Json<Signal>,
+) -> Response {
+    if !signal_authorized(&state, &headers, &signal.source) {
+        if classify_source(&signal.source) == SourceKind::Manual {
+            return unauthorized_manual();
+        }
+        return unauthorized();
+    }
+    match state.engine.preview_signal(signal).await {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
         Err(e) => err_response(e),
     }

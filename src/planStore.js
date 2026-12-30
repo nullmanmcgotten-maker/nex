@@ -49,9 +49,20 @@ function formatPlanCard(plan) {
     : `${t.label} ${fmt(t.price)} (${t.pct}%${t.r != null ? ' · ' + fmt(t.r, 2) + 'R' : ''})`).join(' · ');
   lines.push(`Targets: ${escHtml(tps)}`);
   lines.push(`Split: ${escHtml(splitText(plan))} · Trail: ${plan.trailEnabled ? 'ON' : 'OFF'}`);
-  lines.push(`Qty: <b>${fmt(plan.qty, 8)}</b> · Value: ${fmt(plan.positionValue, 2)} · Leverage: ${fmt(plan.leverage, 2)}x · Margin: ${fmt(plan.margin, 2)}`);
+  const pv = plan.enginePreview;
+  if (pv && pv.ok) {
+    lines.push(`<b>Engine sizing: Qty ${fmt(pv.qty, 8)}</b> · Notional ${fmt(pv.notional_usd, 2)} · Risk ${fmt(pv.risk_usd, 2)} (${fmt(pv.risk_pct, 2)}%) · Leverage ${fmt(pv.leverage, 2)}x`);
+    lines.push(`Engine mode: <b>${escHtml(String(pv.mode || '').toUpperCase())}</b>${pv.will_send === false ? ' — approving records the plan but sends NO order' : ' — approval will send an order'}`);
+  } else if (pv) {
+    lines.push(`⚠ <b>Engine preview: ${escHtml(pv.mode ? String(pv.mode).toUpperCase() + ' · ' : '')}${escHtml(pv.code || 'unavailable')}</b> — ${escHtml(pv.reason || pv.error || 'engine sizing unavailable')}`);
+    if (pv.will_send === false) lines.push('⚠ Engine mode is Shadow/Paper: approving records the plan but sends NO order.');
+  } else {
+    lines.push('⚠ Engine sizing not checked yet — planner estimate only.');
+  }
+  lines.push(`Planner estimate: Qty ${fmt(plan.qty, 8)} · Value ${fmt(plan.positionValue, 2)} · Leverage ${fmt(plan.leverage, 2)}x · Margin ${fmt(plan.margin, 2)}`);
   lines.push(`Balance: ${fmt(plan.balance, 2)} · Est. liq: ${fmt(plan.estimatedLiquidation)}`);
-  lines.push(`<b>Lost if stop hit: ${fmt(plan.moneyLostIfStop, 2)}</b> (risk ${fmt(plan.riskPct, 2)}% · costs ${fmt(plan.costR, 3)}R)`);
+  lines.push(`<b>Lost if stop hit: ${fmt(pv && pv.ok && pv.risk_usd != null ? pv.risk_usd : plan.moneyLostIfStop, 2)}</b> (risk ${fmt(pv && pv.ok && pv.risk_pct != null ? pv.risk_pct : plan.riskPct, 2)}% · costs ${fmt(plan.costR, 3)}R)`);
+  if (plan.submittedQty != null) lines.push(`Engine submitted qty: <b>${fmt(plan.submittedQty, 8)}</b>`);
   if (plan.warnings && plan.warnings.length) lines.push(`⚠ ${plan.warnings.map(escHtml).join('; ')}`);
   lines.push(`<i>Expires ${new Date(plan.expiresAt).toLocaleString()} · status ${escHtml(plan.status)}</i>`);
   return lines.join('\n');
@@ -204,6 +215,36 @@ function createPlanStore(opts = {}) {
     return { ...defaultSettings, ...(settings && typeof settings === 'object' ? settings : {}) };
   }
 
+  async function fetchEnginePreview(p) {
+    const t = now();
+    if (!engine || typeof engine.previewSignal !== 'function') {
+      return { ok: false, code: 'preview_unavailable', error: 'engine preview client is not configured', fetchedAt: t };
+    }
+    try {
+      const pv = await engine.previewSignal(buildEngineSignal(p, t));
+      if (!pv || typeof pv !== 'object' || Array.isArray(pv)) {
+        return { ok: false, code: 'preview_unavailable', error: 'engine returned an empty preview', fetchedAt: t };
+      }
+      return { ...pv, fetchedAt: t };
+    } catch (e) {
+      return {
+        ok: false,
+        code: String((e && e.code) || 'preview_unavailable'),
+        error: String((e && e.message) || e).slice(0, 300),
+        fetchedAt: t,
+      };
+    }
+  }
+
+  async function updatePreview(p) {
+    const pv = await fetchEnginePreview(p);
+    p.enginePreview = pv;
+    const stored = state.plans.find(x => x.id === p.id);
+    if (stored && stored !== p) stored.enginePreview = clone(pv);
+    else if (stored) stored.enginePreview = clone(pv);
+    return pv;
+  }
+
   /**
    * Propose and persist a new plan. Returns { ok, plan, duplicate? } or { ok:false, code, error }.
    * `notify` (Telegram card) runs after persistence; failure to notify never drops the plan.
@@ -221,6 +262,8 @@ function createPlanStore(opts = {}) {
     addPlanFields(p, { id, signal, venue, t });
     state.plans.unshift(p);
     if (state.plans.length > maxPlans) state.plans.length = maxPlans;
+    save();
+    await updatePreview(p);
     save();
     await notifyPlan(p);
     return { ok: true, plan: clone(p), duplicate: false };
@@ -298,14 +341,33 @@ function createPlanStore(opts = {}) {
     next.actionLog.push({ action: 'edited', at: t, source: 'operator', fields: Object.keys(patch || {}) });
     Object.assign(p, next);
     save();
+    await updatePreview(p);
+    save();
     await refreshTelegramCard(p, 'Edited — review and approve');
     return { ok: true, plan: clone(p) };
+  }
+
+  /** Refresh only the engine sizing preview for a pending plan. */
+  async function refreshPreview(id) {
+    sweepExpired();
+    const p = state.plans.find(x => x.id === id);
+    if (!p) return { ok: false, code: 'not_found', error: 'plan not found' };
+    if (inFlight.has(id) || p.status === 'approving') {
+      return { ok: false, code: 'in_progress', status: p.status, error: 'plan is already being submitted' };
+    }
+    if (p.status !== 'pending') {
+      return { ok: false, code: 'not_pending', status: p.status, error: `plan is ${p.status}`, plan: clone(p) };
+    }
+    await updatePreview(p);
+    save();
+    return { ok: true, plan: clone(p), enginePreview: clone(p.enginePreview) };
   }
 
   function finishApproval(p, outcome, source) {
     const t = now();
     const st = String(outcome && outcome.status || '').toUpperCase();
     p.engine = outcome ? clone(outcome) : null;
+    if (outcome && outcome.qty != null && outcome.qty !== '') p.submittedQty = outcome.qty;
     p.engineStatus = st || null;
     p.engineReason = outcome && outcome.reason ? String(outcome.reason) : null;
     if (st === 'REJECTED' || st === 'FAILED') p.status = 'failed';
@@ -369,6 +431,8 @@ function createPlanStore(opts = {}) {
       if (!engine || typeof engine.submitSignal !== 'function') {
         return { ok: false, code: 'engine_not_configured', error: 'engine client is not available' };
       }
+      // Refresh the engine sizing preview right before submitting; never block on it.
+      await updatePreview(p);
       const t = now();
       p.status = 'approving';
       p.updatedAt = t;
@@ -442,7 +506,7 @@ function createPlanStore(opts = {}) {
   load();
   return {
     file, dataDir,
-    createPlan, patchPlan, approve, reject, list, get, sweepExpired,
+    createPlan, patchPlan, approve, reject, refreshPreview, list, get, sweepExpired,
     formatPlanCard, planReplyMarkup, buildEngineSignal,
     _state: state,
   };

@@ -16,7 +16,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const CONFIRM = 'ENABLE LIVE TRADING';
-const DEFAULT_LIMITS = { maxPositionUsd: 100, maxOpenPositions: 3, maxDailyLossPct: 3 };
+const DEFAULT_LIMITS = { maxPositionUsd: 100, maxOpenPositions: 1, maxDailyLossPct: 2 };
 const RETIRED_MSG = 'Legacy direct live execution is disabled — the Rust engine handles orders (see the Execution Engine panel in Trade Signals).';
 
 // Kept only for callers/imports that still reference the helper; never used to send anything.

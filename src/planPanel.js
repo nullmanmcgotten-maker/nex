@@ -14,6 +14,7 @@
   let _pollTimer = null;
   let _tickTimer = null;
   let _lastError = '';
+  const _previewRefreshing = new Set();
 
   function esc(v) {
     return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -70,13 +71,16 @@
   function planSummary(p) {
     const side = String(p.side || '').toUpperCase();
     const active = p.id === _selectedId;
+    const pvOk = !!(p.enginePreview && p.enginePreview.ok);
+    const qty = pvOk ? p.enginePreview.qty : p.qty;
+    const riskPct = pvOk && p.enginePreview.risk_pct != null ? p.enginePreview.risk_pct : p.riskPct;
     return `<div onclick="planSelect('${esc(p.id)}')" style="cursor:pointer;padding:8px 10px;border:1px solid ${active ? 'var(--amber)' : 'var(--border2)'};border-radius:6px;margin-bottom:6px;background:${active ? 'rgba(245,166,35,.08)' : 'transparent'};">
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <strong style="font-family:var(--mono);font-size:12px;">${esc(p.symbol)} · ${esc(side)}</strong>
         <span class="badge" style="color:${statusColor(p.status)};font-size:9px;">${esc(String(p.status || '').toUpperCase())}</span>
         <span style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--muted);">${esc(fmtTime(p.createdAt))}</span>
       </div>
-      <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:3px;">entry ${esc(fmt(p.entryPrice))} · stop ${esc(fmt(p.stop))} · qty ${esc(fmt(p.qty, 8))} · risk ${esc(fmt(p.riskPct, 2))}%</div>
+      <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:3px;">entry ${esc(fmt(p.entryPrice))} · stop ${esc(fmt(p.stop))} · ${pvOk ? 'engine' : 'planner'} qty ${esc(fmt(qty, 8))} · risk ${esc(fmt(riskPct, 2))}%</div>
       ${p.status === 'pending' ? `<div class="plan-cd" data-exp="${esc(p.expiresAt)}" style="font-family:var(--mono);font-size:9px;color:var(--amber);margin-top:2px;"></div>` : ''}
     </div>`;
   }
@@ -127,6 +131,20 @@
     const canEdit = pending && !_busy;
     const actionLog = Array.isArray(p.actionLog) ? p.actionLog.slice(-5).reverse() : [];
     const logs = actionLog.map(a => `<div style="font-family:var(--mono);font-size:9px;color:var(--muted);">${esc(fmtTime(a.at))} · ${esc(a.action)}${a.source ? ' (' + esc(a.source) + ')' : ''}${a.engineStatus ? ' → ' + esc(a.engineStatus) : ''}${a.error ? ' · ' + esc(a.error) : ''}</div>`).join('');
+    const pv = p.enginePreview;
+    const pvOk = !!(pv && pv.ok);
+    const pvUnavailable = pv && !pv.ok && ['preview_unavailable', 'engine_offline', 'engine_not_configured', 'engine_http'].includes(String(pv.code || ''));
+    const qtyShown = pvOk && pv.qty != null ? pv.qty : p.qty;
+    const qtyLabel = pvOk ? 'QTY · ENGINE' : 'QTY · PLANNER';
+    const notionalShown = pvOk && pv.notional_usd != null ? pv.notional_usd : p.positionValue;
+    const levShown = pvOk && pv.leverage != null ? pv.leverage : p.leverage;
+    const riskUsdShown = pvOk && pv.risk_usd != null ? pv.risk_usd : p.moneyLostIfStop;
+    const riskPctShown = pvOk && pv.risk_pct != null ? pv.risk_pct : p.riskPct;
+    const enginePreviewHtml = pv
+      ? (pvOk
+        ? `<div style="font-family:var(--mono);font-size:10px;color:var(--green);margin-bottom:8px;">ENGINE PREVIEW · mode ${esc(String(pv.mode || '').toUpperCase())} · qty ${esc(fmt(pv.qty, 8))} · notional ${esc(fmt(pv.notional_usd, 2))} · risk ${esc(fmt(pv.risk_usd, 2))} (${esc(fmt(pv.risk_pct, 2))}%) · lev ${esc(fmt(pv.leverage, 2))}x · equity ${esc(fmt(pv.equity, 2))}${pv.will_send === false ? ' · NO ORDER (shadow/paper)' : ' · will send order'}</div>`
+        : `<div style="font-family:var(--mono);font-size:10px;color:${pvUnavailable ? 'var(--amber)' : 'var(--red)'};margin-bottom:8px;">${pvUnavailable ? 'ENGINE PREVIEW UNAVAILABLE' : 'ENGINE WOULD REJECT'} · ${esc(String(pv.mode || '').toUpperCase())}${pvUnavailable ? '' : ' · ' + esc(pv.code || 'rejected')} — ${esc(pv.reason || pv.error || '')}${pv.will_send === false ? ' · NO ORDER (shadow/paper)' : ''}</div>`)
+      : `<div style="font-family:var(--mono);font-size:10px;color:var(--amber);margin-bottom:8px;">ENGINE PREVIEW loading… (planner numbers shown until the engine responds)</div>`;
 
     el.innerHTML = `
       <div class="card" style="padding:14px;">
@@ -141,14 +159,16 @@
           <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">ENTRY (${esc(p.entry?.type || 'market')})</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(p.entryPrice))}</div></div>
           <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">STOP</div><div style="font-family:var(--mono);font-size:13px;color:var(--red);">${esc(fmt(p.stop))}</div></div>
           <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">R</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(p.rValue))}</div></div>
-          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">QTY</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(p.qty, 8))}</div></div>
-          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">POSITION VALUE</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(p.positionValue, 2))}</div></div>
-          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">LEVERAGE / MARGIN</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(p.leverage, 2))}x · ${esc(fmt(p.margin, 2))}</div></div>
+          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">${esc(qtyLabel)}</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(qtyShown, 8))}</div></div>
+          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">${pvOk ? 'NOTIONAL · ENGINE' : 'POSITION VALUE · PLANNER'}</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(notionalShown, 2))}</div></div>
+          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">${pvOk ? 'LEVERAGE · ENGINE' : 'LEVERAGE / MARGIN'}</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(levShown, 2))}x${pvOk ? '' : ' · ' + esc(fmt(p.margin, 2))}</div></div>
           <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">EST. LIQUIDATION</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(p.estimatedLiquidation))}</div></div>
           <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">BALANCE</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(p.balance, 2))}</div></div>
-          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">LOST IF STOP HIT</div><div style="font-family:var(--mono);font-size:13px;color:var(--red);">${esc(fmt(p.moneyLostIfStop, 2))}</div></div>
-          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">RISK / COSTS</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(p.riskPct, 2))}% · ${esc(fmt(p.costR, 3))}R</div></div>
+          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">${pvOk ? 'ENGINE RISK' : 'LOST IF STOP HIT · PLANNER'}</div><div style="font-family:var(--mono);font-size:13px;color:var(--red);">${esc(fmt(riskUsdShown, 2))}</div></div>
+          <div><div style="font-family:var(--mono);font-size:9px;color:var(--muted);">${pvOk ? 'ENGINE RISK %' : 'RISK / COSTS · PLANNER'}</div><div style="font-family:var(--mono);font-size:13px;">${esc(fmt(riskPctShown, 2))}%${pvOk ? '' : ' · ' + esc(fmt(p.costR, 3)) + 'R'}</div></div>
         </div>
+        ${enginePreviewHtml}
+        ${p.submittedQty != null ? `<div style="font-family:var(--mono);font-size:10px;color:var(--green);margin-bottom:8px;">Engine submitted qty: ${esc(fmt(p.submittedQty, 8))}</div>` : ''}
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">${targets || '<span style="font-family:var(--mono);font-size:10px;color:var(--muted);">No targets</span>'}</div>
         <div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:8px;">Trail: <strong style="color:${p.trailEnabled ? 'var(--green)' : 'var(--muted)'};">${p.trailEnabled ? 'ON · ' + esc(p.trail?.mode || 'atr') + ' ' + esc(fmt(p.trail?.atrMult, 2)) + '×ATR' : 'OFF · single TP'}</strong> · Split: ${esc((p.split || []).join(' / '))}</div>
         ${(p.warnings && p.warnings.length) ? `<div style="font-family:var(--mono);font-size:10px;color:var(--amber);margin-bottom:8px;">⚠ ${p.warnings.map(esc).join('; ')}</div>` : ''}
@@ -165,6 +185,21 @@
       </div>`;
     if (_editing) renderEditForm(p);
     renderCountdown();
+    maybeRefreshPreview();
+  }
+
+  function maybeRefreshPreview() {
+    const p = selected();
+    if (!p || p.status !== 'pending') return;
+    const pv = p.enginePreview;
+    const fresh = pv && pv.fetchedAt && (Date.now() - Number(pv.fetchedAt) < 15000);
+    if (fresh || _previewRefreshing.has(p.id)) return;
+    _previewRefreshing.add(p.id);
+    planApi(`/api/plans/${encodeURIComponent(p.id)}/preview`, { method: 'POST', body: {} })
+      .then(() => loadPlans(true))
+      .then(() => { if (!_editing && selected()?.id === p.id) renderPlanCard(); })
+      .catch(() => {})
+      .finally(() => _previewRefreshing.delete(p.id));
   }
 
   function renderEditForm(p) {

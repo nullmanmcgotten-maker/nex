@@ -457,9 +457,23 @@ impl BinanceVenue {
         let params = algo_order_params(&order.symbol, exit_side, kind, order.qty, trigger, &order.client_id);
         if let Err(e) = self.request("POST", "/fapi/v1/algoOrder", params, true).await {
             let duplicate = e.to_string().to_lowercase().contains("duplicate") || e.to_string().contains("-4116");
-            let exists = if duplicate { self.find_algo_order(&order.client_id).await.ok().flatten().is_some() } else { false };
-            if !exists {
+            if !duplicate {
                 return Err(VenueError::ProtectionFailed(format!("{kind} algo order failed: {e}")));
+            }
+            // A duplicate client id may mean the order is already live. Verify by lookup:
+            // an errored lookup is ambiguous and must be reported for retry, never treated
+            // as proof the order is missing.
+            match self.find_algo_order(&order.client_id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(VenueError::ProtectionFailed(format!("{kind} algo order failed: {e}")));
+                }
+                Err(lookup_err) => {
+                    return Err(VenueError::Other(format!(
+                        "{kind} algo order duplicate ({}); lookup failed and will be retried: {}",
+                        order.client_id, lookup_err
+                    )));
+                }
             }
         }
         self.remember_symbol(&order.client_id, &order.symbol);
@@ -598,9 +612,19 @@ impl Venue for BinanceVenue {
         if let Err(e) = self.request("POST", "/fapi/v1/algoOrder", params, true).await {
             // Idempotent retry: if this exact stop already exists at the exchange, treat as placed.
             let duplicate = e.to_string().to_lowercase().contains("duplicate") || e.to_string().contains("-4116");
-            let exists = if duplicate { self.find_algo_order(&stop_cid).await.ok().flatten().is_some() } else { false };
-            if !exists {
+            if !duplicate {
                 return Err(VenueError::ProtectionFailed(format!("STOP_MARKET algo order failed: {e}")));
+            }
+            match self.find_algo_order(&stop_cid).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(VenueError::ProtectionFailed(format!("STOP_MARKET algo order failed: {e}")));
+                }
+                Err(lookup_err) => {
+                    return Err(VenueError::Other(format!(
+                        "STOP_MARKET algo order duplicate ({stop_cid}); lookup failed and will be retried: {lookup_err}"
+                    )));
+                }
             }
         }
         if let Some(tp) = pos.take_profit {
@@ -639,11 +663,10 @@ impl Venue for BinanceVenue {
         match res {
             Ok(json) => Ok(parse_order_json(&json, client_id)),
             Err(VenueError::Rejected(m)) if m.contains("-2013") || m.to_lowercase().contains("does not exist") => {
-                // Not a regular order: try the conditional/algo order endpoint.
-                match self.find_algo_order(client_id).await {
-                    Ok(v) => Ok(v),
-                    Err(_) => Ok(None),
-                }
+                // Not a regular order: try the conditional/algo order endpoint. Propagate
+                // lookup errors so callers retry instead of treating the order as absent
+                // (which could place duplicate stops or close a protected position).
+                self.find_algo_order(client_id).await
             }
             Err(e) => Err(e),
         }
@@ -840,5 +863,130 @@ mod tests {
         assert_eq!(triggered_order_id(&fired), Some("123".to_string()));
         let waiting: Value = serde_json::from_str(r#"{"algoStatus":"NEW","actualOrderId":""}"#).unwrap();
         assert_eq!(triggered_order_id(&waiting), None);
+    }
+
+    async fn mock_binance(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn mock_venue(base_url: &str) -> BinanceVenue {
+        let mut v = BinanceVenue::new(true, "test-key".into(), "test-secret".into(), 1);
+        v.base_url = base_url.into();
+        v.symbol_info.lock().unwrap().insert(
+            "BTCUSDT".into(),
+            SymbolInfo {
+                symbol: "BTCUSDT".into(),
+                tradable: true,
+                step_size: Decimal::from_str("0.001").unwrap(),
+                min_qty: Decimal::from_str("0.001").unwrap(),
+                min_notional: Decimal::from(5),
+                tick_size: Decimal::from_str("0.1").unwrap(),
+            },
+        );
+        v
+    }
+
+    async fn order_not_found() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"code": -2013, "msg": "Order does not exist."})),
+        )
+    }
+
+    async fn algo_server_error() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"code": -1000, "msg": "algo lookup unavailable"})),
+        )
+    }
+
+    async fn algo_duplicate() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"code": -4116, "msg": "Duplicate order sent."})),
+        )
+    }
+
+    async fn algo_existing() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "algoId": 1, "clientAlgoId": "cid-s", "algoStatus": "NEW",
+                "algoType": "CONDITIONAL", "triggerPrice": "90", "quantity": "1",
+                "side": "SELL", "symbol": "BTCUSDT"
+            })),
+        )
+    }
+
+    #[tokio::test]
+    async fn find_order_propagates_algo_lookup_error_instead_of_none() {
+        let app = axum::Router::new()
+            .route("/fapi/v1/order", axum::routing::get(order_not_found))
+            .route("/fapi/v1/algoOrder", axum::routing::get(algo_server_error));
+        let v = mock_venue(&mock_binance(app).await);
+        v.remember_symbol("cid-s", "BTCUSDT");
+        let err = v.find_order("cid-s").await.unwrap_err();
+        assert!(matches!(err, VenueError::Network(_)), "{err:?}");
+        assert!(err.to_string().contains("algo lookup unavailable"));
+    }
+
+    fn stop_order(client_id: &str) -> ProtectiveOrder {
+        ProtectiveOrder {
+            client_id: client_id.into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Long,
+            kind: ProtectiveKind::StopMarket,
+            qty: Decimal::ONE,
+            trigger: Decimal::from(90),
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_stop_with_failed_lookup_is_ambiguous_retry_not_absent() {
+        let app = axum::Router::new().route(
+            "/fapi/v1/algoOrder",
+            axum::routing::get(algo_server_error).post(algo_duplicate),
+        );
+        let v = mock_venue(&mock_binance(app).await);
+        let err = v.place_stop(&stop_order("cid-s")).await.unwrap_err();
+        assert!(err.is_ambiguous(), "lookup failure must be retried, got {err:?}");
+        assert!(err.to_string().contains("lookup failed"));
+        assert!(err.to_string().contains("algo lookup unavailable"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_protection_stop_with_failed_lookup_is_ambiguous_retry() {
+        let app = axum::Router::new().route(
+            "/fapi/v1/algoOrder",
+            axum::routing::get(algo_server_error).post(algo_duplicate),
+        );
+        let v = mock_venue(&mock_binance(app).await);
+        let pos = Position {
+            client_id_base: "cid".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Long,
+            qty: Decimal::ONE,
+            entry_price: Decimal::from(100),
+            stop: Decimal::from(90),
+            take_profit: None,
+        };
+        let err = v.place_protection(&pos).await.unwrap_err();
+        assert!(err.is_ambiguous(), "lookup failure must be retried, got {err:?}");
+        assert!(err.to_string().contains("lookup failed"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_stop_with_existing_order_is_idempotent_success() {
+        let app = axum::Router::new().route(
+            "/fapi/v1/algoOrder",
+            axum::routing::get(algo_existing).post(algo_duplicate),
+        );
+        let v = mock_venue(&mock_binance(app).await);
+        v.place_stop(&stop_order("cid-s")).await.unwrap();
     }
 }

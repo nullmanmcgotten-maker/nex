@@ -145,9 +145,13 @@ Start with testnet/practice and a tiny `maxPositionUsd` first.
 See `engine.example.json`. Fields (camelCase aliases accepted for `risk`):
 
 - `venue`, `mode`, `symbols`, `timeframe`, `strategy`
-- `risk`: `riskPct`, `maxPositionUsd`, `maxOpen`, `maxSameDirection`,
-  `maxTotalExposureUsd`, `maxDailyLossPct`, `maxDrawdownPct`,
-  `maxSpreadPct`, `maxPriceMovePct`, `maxLeverage`
+- `risk`: `riskPct` (default `0.25`), `maxPositionUsd`, `maxOpen` (default
+  `1`), `maxSameDirection`, `maxTotalExposureUsd`, `maxDailyLossPct`
+  (default `2`), `maxDrawdownPct`, `maxSpreadPct`, `maxPriceMovePct`,
+  `maxLeverage`
+- `feeRate` / `slippageRate`: per-side fee and slippage assumptions used for
+  fee-aware break-even and trailing-stop floors (default `0.0005` each; the
+  break-even stop after TP1 includes the full round trip of fees + slippage)
 - `modes`: per-source starting modes (`shadow`, `paper`, `approve_each`,
   `auto_small`, `auto`; wildcard keys like `telegram:*` / `strategy:*`
   supported). Unset sources start in `shadow`; `manual` starts in `auto`

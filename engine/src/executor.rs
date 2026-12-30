@@ -94,15 +94,21 @@ pub fn compute_exit_parts(
     (p1.normalize(), p2.normalize(), p3.normalize(), merged)
 }
 
-/// Break-even stop after TP1. Before fees/buffer this is the entry price; the
-/// function is kept separate so a fee buffer can be added without changing callers.
-pub fn break_even_price(entry: Decimal) -> Decimal {
-    entry
+/// Round-trip cost rate (entry + exit fees and slippage) from per-side rates.
+pub fn round_trip_cost_rate(fee_rate: Decimal, slippage_rate: Decimal) -> Decimal {
+    (fee_rate.max(Decimal::ZERO) + slippage_rate.max(Decimal::ZERO)) * Decimal::from(2)
+}
+
+/// Fee-aware break-even stop after TP1 (and the floor for the runner trail).
+/// Long: entry * (1 + roundTripCosts), short: entry * (1 - roundTripCosts).
+pub fn break_even_price(entry: Decimal, side: Side, round_trip_rate: Decimal) -> Decimal {
+    let rate = round_trip_rate.max(Decimal::ZERO);
+    (entry * (Decimal::ONE + side.dir() * rate)).normalize()
 }
 
 /// Engine-managed trailing stop for the runner.
 /// `watermark` is the best price seen since TP2 (highest for long, lowest for short).
-pub fn trail_stop_price(trade: &Trade, watermark: Decimal) -> Option<Decimal> {
+pub fn trail_stop_price(trade: &Trade, watermark: Decimal, round_trip_rate: Decimal) -> Option<Decimal> {
     let dir = trade.side.dir();
     let ex = &trade.exit;
     let distance = match ex.trail_mode.as_str() {
@@ -115,8 +121,8 @@ pub fn trail_stop_price(trade: &Trade, watermark: Decimal) -> Option<Decimal> {
         return None;
     }
     let raw = watermark - dir * distance;
-    // The trail never moves behind break-even.
-    let be = break_even_price(trade.avg_fill_price.unwrap_or(trade.stop));
+    // The trail never moves behind fee-aware break-even.
+    let be = break_even_price(trade.avg_fill_price.unwrap_or(trade.stop), trade.side, round_trip_rate);
     Some(if dir > Decimal::ZERO { raw.max(be) } else { raw.min(be) }.normalize())
 }
 
@@ -153,6 +159,40 @@ pub struct SubmitOutcome {
     #[serde(with = "dec_opt_str")]
     pub qty: Option<Decimal>,
     pub duplicate: bool,
+}
+
+/// Read-only engine sizing preview for an approval card. Uses the same risk gate and
+/// venue rules/account state as submission, but never inserts or sends an order.
+#[derive(Clone, Debug, Serialize)]
+pub struct PreviewOutcome {
+    pub id: String,
+    pub source: String,
+    pub symbol: String,
+    pub mode: Mode,
+    /// False only for Shadow/Paper sources, where approval records but never sends.
+    pub will_send: bool,
+    pub ok: bool,
+    #[serde(with = "dec_opt_str")]
+    pub qty: Option<Decimal>,
+    #[serde(with = "dec_opt_str")]
+    pub notional_usd: Option<Decimal>,
+    #[serde(with = "dec_opt_str")]
+    pub risk_usd: Option<Decimal>,
+    #[serde(with = "dec_opt_str")]
+    pub entry_ref: Option<Decimal>,
+    #[serde(with = "dec_opt_str")]
+    pub stop_distance: Option<Decimal>,
+    #[serde(with = "dec_opt_str")]
+    pub equity: Option<Decimal>,
+    /// Effective risk as a percent of equity.
+    #[serde(with = "dec_opt_str")]
+    pub risk_pct: Option<Decimal>,
+    /// Effective notional / equity leverage.
+    #[serde(with = "dec_opt_str")]
+    pub leverage: Option<Decimal>,
+    pub code: Option<String>,
+    pub reason: Option<String>,
+    pub rule: Option<u8>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -241,6 +281,10 @@ impl Engine {
         }
     }
 
+    pub fn round_trip_cost_rate(&self) -> Decimal {
+        round_trip_cost_rate(self.config.fee_rate, self.config.slippage_rate)
+    }
+
     async fn build_account_state(
         &self,
         signal: &Signal,
@@ -310,7 +354,12 @@ impl Engine {
         })
     }
 
-    async fn evaluate_gate(&self, signal: &Signal, mode: Mode, now: i64) -> Result<ApprovedOrder, RejectReason> {
+    async fn evaluate_gate_with_account(
+        &self,
+        signal: &Signal,
+        mode: Mode,
+        now: i64,
+    ) -> Result<(ApprovedOrder, AccountState), RejectReason> {
         let rules = self
             .venue
             .rules(&signal.symbol)
@@ -326,7 +375,83 @@ impl Engine {
             .await
             .map_err(|e| RejectReason::VenueError(e.to_string()))?;
         let cfg = self.risk_config_for(mode);
-        risk::check(signal, &acct, &cfg)
+        let approved = risk::check(signal, &acct, &cfg)?;
+        Ok((approved, acct))
+    }
+
+    async fn evaluate_gate(&self, signal: &Signal, mode: Mode, now: i64) -> Result<ApprovedOrder, RejectReason> {
+        self.evaluate_gate_with_account(signal, mode, now).await.map(|(approved, _)| approved)
+    }
+
+    /// Engine-backed preview for approval cards: same venue/account/risk gate as a real
+    /// submit, but no ledger row and no order. Returns ok=false with the rejection code
+    /// and message when the engine would refuse the trade.
+    pub async fn preview_signal(&self, signal: Signal) -> Result<PreviewOutcome, EngineError> {
+        signal.validate().map_err(EngineError::BadRequest)?;
+        if !self.config.venue_matches(&signal.venue) {
+            return Err(EngineError::BadRequest(format!(
+                "signal venue {} does not match this engine's venue {}",
+                signal.venue, self.config.venue
+            )));
+        }
+        let id = signal.id.clone();
+        let source = signal.source.clone();
+        let symbol = signal.symbol.clone();
+        let now = now_ms();
+        let mode = resolve_mode(&signal.source, &self.config.modes, &self.ledger);
+        let will_send = !matches!(mode, Mode::Shadow | Mode::Paper);
+        match self.evaluate_gate_with_account(&signal, mode, now).await {
+            Ok((approved, acct)) => {
+                let risk_pct = if acct.equity > Decimal::ZERO {
+                    Some((approved.risk_usd / acct.equity) * Decimal::from(100))
+                } else {
+                    None
+                };
+                let leverage = if acct.equity > Decimal::ZERO {
+                    Some(approved.notional_usd / acct.equity)
+                } else {
+                    None
+                };
+                Ok(PreviewOutcome {
+                    id,
+                    source,
+                    symbol,
+                    mode,
+                    will_send,
+                    ok: true,
+                    qty: Some(approved.qty),
+                    notional_usd: Some(approved.notional_usd),
+                    risk_usd: Some(approved.risk_usd),
+                    entry_ref: Some(approved.entry_ref),
+                    stop_distance: Some(approved.stop_distance),
+                    equity: Some(acct.equity),
+                    risk_pct,
+                    leverage,
+                    code: None,
+                    reason: None,
+                    rule: None,
+                })
+            }
+            Err(rej) => Ok(PreviewOutcome {
+                id,
+                source,
+                symbol,
+                mode,
+                will_send,
+                ok: false,
+                qty: None,
+                notional_usd: None,
+                risk_usd: None,
+                entry_ref: None,
+                stop_distance: None,
+                equity: None,
+                risk_pct: None,
+                leverage: None,
+                code: Some(rej.code().into()),
+                reason: Some(rej.message()),
+                rule: Some(rej.rule()),
+            }),
+        }
     }
 
     fn maybe_demote(&self, source: &str, mode: Mode, reason: &str, now: i64) {
@@ -652,8 +777,17 @@ impl Engine {
                 self.ledger.transition(id, &[TradeStatus::Filled], TradeStatus::Protected, Some(&reason), now, &[])?;
                 Ok(self.ledger.get(id)?.unwrap())
             }
+            Err(pe) if pe.is_ambiguous() => {
+                // The request may have placed the stop (timeout/network/lookup failure):
+                // leave FILLED and let the reconciler verify and retry; closing here could
+                // close a position that is already protected.
+                let now = now_ms();
+                let reason = format!("stop placement unconfirmed ({pe}); reconciler will retry");
+                self.ledger.patch(id, &[("reason", Some(reason))], now)?;
+                Ok(self.ledger.get(id)?.unwrap())
+            }
             Err(pe) => {
-                // Stop failed: close immediately rather than leaving an unprotected position.
+                // Stop definitively rejected: close immediately rather than leaving an unprotected position.
                 let now = now_ms();
                 match self.venue.close(&trade.symbol).await {
                     Ok(()) => {
@@ -717,6 +851,14 @@ impl Engine {
         // 1) The stop for the full filled quantity is always placed first.
         if let Err(pe) = self.venue.place_stop(&stop_order).await {
             let now = now_ms();
+            if pe.is_ambiguous() {
+                let reason = format!(
+                    "stop placement unconfirmed ({pe}); reconciler will retry for qty {}",
+                    filled_qty.normalize()
+                );
+                self.ledger.patch(id, &[("reason", Some(reason))], now)?;
+                return Ok(self.ledger.get(id)?.unwrap());
+            }
             match self.venue.close(&trade.symbol).await {
                 Ok(()) => {
                     let reason = format!(
@@ -1049,14 +1191,14 @@ mod tests {
         e.config.risk.max_leverage = dec("10");
         e.config.risk.max_total_exposure_usd = dec("5000");
         v.set_entry_mode(EntryMode::Partial(dec("0.4")));
-        // request 2.5 units, only 40% fills => 1.0 exactly (step 0.001 floor)
+        // 0.25% of 1000 equity = 2.5 USDT risk / 2 stop => 1.25 units requested; 40% fills = 0.5
         let out = e.submit_signal(signal("s-partial", "manual")).await.unwrap();
         assert_eq!(out.status, TradeStatus::Protected);
         let t = e.ledger.get("s-partial").unwrap().unwrap();
-        assert_eq!(t.qty, dec("2.5"));
-        assert_eq!(t.filled_qty, Some(dec("1")));
-        assert_eq!(v.protections()[0].qty, dec("1"));
-        assert_eq!(v.positions()[0].qty, dec("1"));
+        assert_eq!(t.qty, dec("1.25"));
+        assert_eq!(t.filled_qty, Some(dec("0.5")));
+        assert_eq!(v.protections()[0].qty, dec("0.5"));
+        assert_eq!(v.positions()[0].qty, dec("0.5"));
     }
 
     #[tokio::test]
@@ -1246,7 +1388,8 @@ mod tests {
 
     #[tokio::test]
     async fn approve_each_waits_for_operator_and_rechecks_risk() {
-        let (e, v) = engine();
+        let (mut e, v) = engine();
+        e.config.risk.max_open = 3;
         e.ledger.mode_set("telegram:-100", Mode::ApproveEach, "test", now_ms()).unwrap();
         let mut s = signal("s-approve", "telegram:-100");
         s.expires_at = now_ms() + 60_000;
@@ -1358,7 +1501,8 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_open_positions_same_direction_are_capped() {
-        let (e, v) = engine();
+        let (mut e, v) = engine();
+        e.config.risk.max_open = 3;
         v.add_position(crate::venue::VenuePosition { symbol: "ETHUSDT".into(), side: Side::Long, qty: dec("1"), entry_price: dec("3000") });
         v.add_position(crate::venue::VenuePosition { symbol: "SOLUSDT".into(), side: Side::Long, qty: dec("1"), entry_price: dec("150") });
         let out = e.submit_signal(signal("s-same-dir", "manual")).await.unwrap();
@@ -1444,6 +1588,61 @@ mod tests {
         let rejected = if ra.status == TradeStatus::Rejected { ra } else { rb };
         assert!(rejected.reason.unwrap_or_default().contains("max_open"));
         assert_eq!(v.entry_orders().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_protection_failure_keeps_filled_for_reconciler_retry() {
+        let (e, v) = engine();
+        v.set_protection_error(Some("algo lookup timeout".into()));
+        v.set_protection_ambiguous(true);
+        let out = e.submit_signal(signal("s-amb-protect", "manual")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Filled);
+        assert_eq!(v.close_calls(), 0);
+        assert!(out.reason.unwrap().contains("unconfirmed"));
+        assert!(v.protections().is_empty());
+    }
+
+    #[test]
+    fn break_even_price_accounts_for_round_trip_fees_and_slippage() {
+        let rt = round_trip_cost_rate(dec("0.0005"), dec("0.0005"));
+        assert_eq!(rt, dec("0.002"));
+        assert_eq!(break_even_price(dec("100"), Side::Long, rt), dec("100.2"));
+        assert_eq!(break_even_price(dec("100"), Side::Short, rt), dec("99.8"));
+        assert_eq!(break_even_price(dec("100"), Side::Long, Decimal::ZERO), dec("100"));
+    }
+
+    #[tokio::test]
+    async fn preview_uses_engine_sizing_without_inserting_or_sending() {
+        let (e, v) = engine();
+        let out = e.preview_signal(signal("s-prev", "manual")).await.unwrap();
+        assert!(out.ok, "{:?}", out);
+        assert_eq!(out.mode, Mode::Auto);
+        assert!(out.will_send);
+        assert_eq!(out.qty, Some(dec("1")));
+        assert_eq!(out.notional_usd, Some(dec("100")));
+        assert_eq!(out.risk_usd, Some(dec("2")));
+        assert_eq!(out.risk_pct, Some(dec("0.2")));
+        assert_eq!(out.leverage, Some(dec("0.1")));
+        assert!(e.ledger.get("s-prev").unwrap().is_none(), "preview must not write a ledger row");
+        assert!(v.entry_orders().is_empty(), "preview must not send an order");
+
+        // A gate rejection is returned as a structured preview, still with no ledger row.
+        v.add_position(crate::venue::VenuePosition { symbol: "ETHUSDT".into(), side: Side::Long, qty: dec("1"), entry_price: dec("3000") });
+        let rej = e.preview_signal(signal("s-prev-rej", "manual")).await.unwrap();
+        assert!(!rej.ok);
+        assert_eq!(rej.code.as_deref(), Some("max_open"));
+        assert_eq!(rej.qty, None);
+        assert!(e.ledger.get("s-prev-rej").unwrap().is_none());
+        assert!(v.entry_orders().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preview_flags_shadow_and_paper_sources_as_no_order() {
+        let (e, _v) = engine();
+        let out = e.preview_signal(signal("s-prev-shadow", "telegram:-100")).await.unwrap();
+        assert!(out.ok);
+        assert_eq!(out.mode, Mode::Shadow);
+        assert!(!out.will_send);
     }
 
 }

@@ -346,6 +346,12 @@ impl Engine {
                     )?;
                     report.protected += 1;
                 }
+                Err(pe) if pe.is_ambiguous() => {
+                    report.errors.push(format!(
+                        "re-protect stop {} unconfirmed ({pe}); will retry",
+                        trade.id
+                    ));
+                }
                 Err(pe) => {
                     let now = now_ms();
                     match self.venue.close(&trade.symbol).await {
@@ -510,7 +516,7 @@ impl Engine {
                 let remaining = (total - tp1_qty).normalize();
                 self.ensure_tiered_stop(
                     &after,
-                    break_even_price(entry),
+                    break_even_price(entry, trade.side, self.round_trip_cost_rate()),
                     remaining,
                     "reconcile: break-even stop after TP1",
                     report,
@@ -633,7 +639,7 @@ impl Engine {
         // Keep the stop at break-even for the remaining quantity (also repairs a missing stop).
         self.ensure_tiered_stop(
             trade,
-            break_even_price(entry),
+            break_even_price(entry, trade.side, self.round_trip_cost_rate()),
             remaining,
             "reconcile: restoring break-even stop after TP1",
             report,
@@ -683,7 +689,7 @@ impl Engine {
             crate::signal::Side::Long => ex.high_watermark,
             crate::signal::Side::Short => ex.low_watermark,
         };
-        let desired = watermark.and_then(|w| trail_stop_price(trade, w)).unwrap_or(trade.stop);
+        let desired = watermark.and_then(|w| trail_stop_price(trade, w, self.round_trip_cost_rate())).unwrap_or(trade.stop);
         if serde_json::to_string(&ex).ok() != serde_json::to_string(&trade.exit).ok() {
             let _ = self.ledger.patch(
                 &trade.id,
@@ -773,8 +779,15 @@ impl Engine {
                 )?;
                 report.protected += 1;
             }
+            Err(pe) if pe.is_ambiguous() => {
+                // The stop may exist (duplicate lookup/network failure): retry next pass.
+                report.errors.push(format!(
+                    "re-place stop {} unconfirmed ({pe}); will retry",
+                    trade.id
+                ));
+            }
             Err(pe) => {
-                // No live stop: close immediately rather than leave the position unprotected.
+                // No live stop and placement was definitively refused: close the position.
                 let now = now_ms();
                 match self.venue.close(&trade.symbol).await {
                     Ok(()) => {
@@ -859,7 +872,7 @@ impl Engine {
             .and_then(|w| {
                 let mut probe = trade.clone();
                 probe.exit = ex.clone();
-                trail_stop_price(&probe, w)
+                trail_stop_price(&probe, w, self.round_trip_cost_rate())
             })
             .unwrap_or(trade.stop);
         let _ = self.ledger.patch(
@@ -1240,6 +1253,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ambiguous_reprotect_failure_retries_without_closing_position() {
+        let (e, v) = engine();
+        let out = e.submit_signal(sig("amb-protect")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Protected);
+        let stop_cid = e.ledger.get("amb-protect").unwrap().unwrap().stop_client_id();
+        v.set_order_status(&stop_cid, crate::venue::VenueOrderStatus::Canceled, Decimal::ZERO, Decimal::ZERO);
+        v.set_protection_error(Some("algo lookup timeout".into()));
+        v.set_protection_ambiguous(true);
+        let rep = e.reconcile_once().await.unwrap();
+        assert_eq!(v.close_calls(), 0, "ambiguous lookup error must not close the position");
+        assert_eq!(v.closed(), Vec::<String>::new());
+        assert!(rep.errors.iter().any(|x| x.contains("unconfirmed")), "{:?}", rep.errors);
+        assert_eq!(e.ledger.get("amb-protect").unwrap().unwrap().status, TradeStatus::Protected);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_tiered_stop_replace_retries_without_closing_position() {
+        let (e, v) = engine();
+        let out = e.submit_signal(tiered_sig("amb-tier", "2", "1.5")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Protected);
+        let stop_cid = e.ledger.get("amb-tier").unwrap().unwrap().stop_client_id();
+        v.set_order_status(&stop_cid, crate::venue::VenueOrderStatus::Canceled, Decimal::ZERO, Decimal::ZERO);
+        v.set_stop_error(Some("algo duplicate lookup failed".into()));
+        v.set_stop_ambiguous(true);
+        let rep = e.reconcile_once().await.unwrap();
+        assert_eq!(v.close_calls(), 0, "ambiguous lookup error must not close the position");
+        assert_eq!(v.closed(), Vec::<String>::new());
+        assert!(rep.errors.iter().any(|x| x.contains("unconfirmed")), "{:?}", rep.errors);
+        assert_eq!(e.ledger.get("amb-tier").unwrap().unwrap().status, TradeStatus::Protected);
+    }
+
+    #[tokio::test]
     async fn risk_watcher_uses_own_timer_and_trips_kill_on_daily_loss() {
         let v = Arc::new(FakeVenue::new());
         let mut cfg = EngineConfig::default();
@@ -1567,46 +1612,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outcome_2_tp1_then_breakeven_is_plus_0_4r() {
+    async fn outcome_2_tp1_then_fee_aware_breakeven_is_profitable() {
         let (e, v) = engine();
         e.submit_signal(tiered_sig("o2", "2", "1.5")).await.unwrap();
         let t = e.ledger.get("o2").unwrap().unwrap();
         let after_tp1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
         assert_eq!(after_tp1.status, TradeStatus::Tp1Done);
-        assert_eq!(after_tp1.stop, dec("100"));
+        // 0.05% fee + 0.05% slippage per side => 0.2% round trip => BE = 100.2
+        assert_eq!(after_tp1.stop, dec("100.2"));
         let new_stop_cid = after_tp1.stop_client_id();
         assert_eq!(new_stop_cid, format!("{}-s1", t.client_id_base));
         let new_stop = v.order(&new_stop_cid).unwrap();
         assert_eq!(new_stop.status, VenueOrderStatus::New);
         assert!(v.cancelled().contains(&t.stop_client_id()), "old stop cancelled after new stop confirmed");
-        // New stop order carries the remaining quantity and break-even trigger.
+        // New stop order carries the remaining quantity and fee-aware break-even trigger.
         let po = v.protective_orders().into_iter().find(|o| o.client_id == new_stop_cid).unwrap();
         assert_eq!(po.kind, crate::venue::ProtectiveKind::StopMarket);
         assert_eq!(po.qty, dec("0.6"));
-        assert_eq!(po.trigger, dec("100"));
-        let after = fill_and_reconcile(&e, &v, &new_stop_cid, dec("0.6"), dec("100")).await;
+        assert_eq!(po.trigger, dec("100.2"));
+        let after = fill_and_reconcile(&e, &v, &new_stop_cid, dec("0.6"), dec("100.2")).await;
         assert_eq!(after.status, TradeStatus::Closed);
-        assert_eq!(r_multiple(&after), dec("0.4"));
+        assert_eq!(r_multiple(&after), dec("0.46"));
     }
 
     #[tokio::test]
     async fn outcome_3_tp1_tp2_runner_at_breakeven_is_plus_1r() {
         let (e, v) = engine();
-        // distance = 2 * 2 = 4 => initial runner trail stop at TP2 104 - 4 = 100 (break-even)
+        // distance = 2 * 2 = 4 => trail 104 - 4 = 100, but fee-aware break-even is 100.2
         e.submit_signal(tiered_sig("o3", "2", "2")).await.unwrap();
         let t = e.ledger.get("o3").unwrap().unwrap();
         let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
         assert_eq!(a1.status, TradeStatus::Tp1Done);
         let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("104")).await;
         assert_eq!(a2.status, TradeStatus::Tp2Done);
-        assert_eq!(a2.stop, dec("100"));
+        assert_eq!(a2.stop, dec("100.2"));
         let stop_cid = a2.stop_client_id();
         assert!(stop_cid.starts_with(&format!("{}-s", t.client_id_base)));
         let po = v.protective_orders().into_iter().find(|o| o.client_id == stop_cid).unwrap();
         assert_eq!(po.qty, dec("0.3"));
-        let after = fill_and_reconcile(&e, &v, &stop_cid, dec("0.3"), dec("100")).await;
+        let after = fill_and_reconcile(&e, &v, &stop_cid, dec("0.3"), dec("100.2")).await;
         assert_eq!(after.status, TradeStatus::Closed);
-        assert_eq!(r_multiple(&after), dec("1.0"));
+        assert_eq!(r_multiple(&after), dec("1.03"));
     }
 
     #[tokio::test]
@@ -1641,18 +1687,19 @@ mod tests {
         let after_restart = e2.ledger.get("t-restart").unwrap().unwrap();
         assert_eq!(after_restart.status, TradeStatus::Tp1Done);
         assert_eq!(after_restart.stop_client_id(), stop_cid);
-        assert_eq!(after_restart.stop, dec("100"));
+        assert_eq!(after_restart.stop, dec("100.2"));
         // No new protection orders after restart: the existing BE stop is sufficient.
         assert_eq!(v.protective_orders().len(), calls_before, "no duplicate stops/TPs after restart");
 
         // TP2 fills after restart -> TP2Done and trail starts; then runner stop fills.
         let a2 = fill_and_reconcile(&e2, &v, &after_restart.tp2_client_id(), dec("0.3"), dec("104")).await;
         assert_eq!(a2.status, TradeStatus::Tp2Done);
+        assert_eq!(a2.stop, dec("101"));
         let trail_cid = a2.stop_client_id();
-        let after = fill_and_reconcile(&e2, &v, &trail_cid, dec("0.3"), dec("100")).await;
+        let after = fill_and_reconcile(&e2, &v, &trail_cid, dec("0.3"), dec("101")).await;
         assert_eq!(after.status, TradeStatus::Closed);
-        // runner at BE => +1.0R total
-        assert_eq!(r_multiple(&after), dec("1.0"));
+        // TP1 +0.8R, TP2 +0.6R, runner at trail 101 +0.15R => +1.55R * 2 = 3.1 / 2 = 1.15R
+        assert_eq!(r_multiple(&after), dec("1.15"));
     }
 
     #[tokio::test]
@@ -1696,7 +1743,7 @@ mod tests {
         let t = e.ledger.get("t-short").unwrap().unwrap();
         let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("98")).await;
         assert_eq!(a1.status, TradeStatus::Tp1Done);
-        assert_eq!(a1.stop, dec("100"));
+        assert_eq!(a1.stop, dec("99.8")); // fee-aware BE for a short at entry 100
         let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("96")).await;
         assert_eq!(a2.status, TradeStatus::Tp2Done);
         assert_eq!(a2.stop, dec("99")); // 96 + 3
@@ -1734,9 +1781,9 @@ mod tests {
         };
         tr.exit.trail_mode = "pct".into();
         tr.exit.trail_pct = Some(dec("2"));
-        assert_eq!(trail_stop_price(&tr, dec("110")), Some(dec("107.8")));
+        assert_eq!(trail_stop_price(&tr, dec("110"), dec("0.002")), Some(dec("107.8")));
         tr.exit.trail_mode = "swing".into();
         tr.exit.trail_swing_step = Some(dec("1.5"));
-        assert_eq!(trail_stop_price(&tr, dec("110")), Some(dec("108.5")));
+        assert_eq!(trail_stop_price(&tr, dec("110"), dec("0.002")), Some(dec("108.5")));
     }
 }

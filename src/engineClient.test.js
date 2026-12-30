@@ -89,6 +89,8 @@ test('endpoint helpers build the right method, path, and body', async () => {
   const c = createEngineClient({ env: { NEXUS_ENGINE_SECRET: 'sec', NEXUS_MANUAL_SECRET: 'man' }, baseUrl: 'http://127.0.0.1:8787', fetchImpl });
   await c.submitSignal({ id: 's1', source: 'strategy:x', venue: 'binance-perp', symbol: 'BTCUSDT', side: 'LONG', entry: { type: 'market' }, stop: '1', created_at: 1, expires_at: 2 });
   await c.submitManualSignal({ id: 'm1', source: 'manual', venue: 'binance-perp', symbol: 'BTCUSDT', side: 'LONG', entry: { type: 'market' }, stop: '1', created_at: 1, expires_at: 2 });
+  await c.previewSignal({ id: 'p1', source: 'strategy:x', venue: 'binance-perp', symbol: 'BTCUSDT', side: 'LONG', entry: { type: 'market' }, stop: '1', created_at: 1, expires_at: 2 });
+  await c.previewSignal({ id: 'p2', source: 'manual:desk', venue: 'binance-perp', symbol: 'BTCUSDT', side: 'LONG', entry: { type: 'market' }, stop: '1', created_at: 1, expires_at: 2 });
   await c.approve('manual:abc/def');
   await c.kill('stop now');
   await c.setMode('telegram:*', 'shadow', 'operator');
@@ -99,9 +101,17 @@ test('endpoint helpers build the right method, path, and body', async () => {
   assert.equal(seen[1].body.id, 'm1');
   assert.equal(seen[1].secret, undefined, 'manual call must not send the general engine key');
   assert.equal(seen[1].manualSecret, 'man');
-  assert.equal(seen[2].url, 'http://127.0.0.1:8787/approve/manual%3Aabc%2Fdef');
-  assert.deepEqual(seen[3].body, { reason: 'stop now' });
-  assert.deepEqual(seen[4].body, { source: 'telegram:*', mode: 'shadow', reason: 'operator' });
+  assert.equal(seen[2].url, 'http://127.0.0.1:8787/preview');
+  assert.equal(seen[2].method, 'POST');
+  assert.equal(seen[2].secret, 'sec');
+  assert.equal(seen[2].manualSecret, undefined);
+  assert.equal(seen[2].body.id, 'p1');
+  assert.equal(seen[3].url, 'http://127.0.0.1:8787/preview');
+  assert.equal(seen[3].secret, undefined, 'manual preview must not send the general engine key');
+  assert.equal(seen[3].manualSecret, 'man');
+  assert.equal(seen[4].url, 'http://127.0.0.1:8787/approve/manual%3Aabc%2Fdef');
+  assert.deepEqual(seen[5].body, { reason: 'stop now' });
+  assert.deepEqual(seen[6].body, { source: 'telegram:*', mode: 'shadow', reason: 'operator' });
 });
 
 test('manual orders use the separate manual key from env or vault, never the engine key', async () => {
@@ -131,4 +141,15 @@ test('manual orders use the separate manual key from env or vault, never the eng
     return true;
   });
   assert.equal(called, 0);
+});
+
+
+test('previewSignal requires the manual key for manual sources and the engine key otherwise', async () => {
+  const dir = vaultDir('eng-only');
+  let called = 0;
+  const c = createEngineClient({ env: { NEXUS_DATA: dir }, dataDir: dir, fetchImpl: async () => { called++; return { ok: true, status: 200, text: async () => '{}' }; } });
+  await assert.rejects(() => c.previewSignal({ source: 'manual', id: 'x' }), (e) => e instanceof EngineNotConfiguredError && /manualSecret|NEXUS_MANUAL_SECRET/.test(e.message));
+  assert.equal(called, 0);
+  await c.previewSignal({ source: 'strategy:x', id: 'y' });
+  assert.equal(called, 1);
 });

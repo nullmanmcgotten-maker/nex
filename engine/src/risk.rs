@@ -46,12 +46,12 @@ pub struct AccountState {
 fn rd(v: &str) -> Decimal {
     Decimal::from_str_exact(v).unwrap()
 }
-fn r_risk_pct() -> Decimal { rd("0.5") }
+fn r_risk_pct() -> Decimal { rd("0.25") }
 fn r_max_position() -> Decimal { rd("100") }
-fn r_max_open() -> usize { 3 }
+fn r_max_open() -> usize { 1 }
 fn r_max_same() -> usize { 2 }
 fn r_max_exposure() -> Decimal { rd("300") }
-fn r_daily_loss() -> Decimal { rd("3") }
+fn r_daily_loss() -> Decimal { rd("2") }
 fn r_drawdown() -> Decimal { rd("6") }
 fn r_spread() -> Decimal { rd("0.10") }
 fn r_move() -> Decimal { rd("1.0") }
@@ -423,6 +423,7 @@ mod tests {
         // 1,000 USDT equity, 0.5% risk, entry 100, stop 98 => 5 USDT risk, 2.5 units.
         // max_position_usd is raised so the risk formula is what binds.
         let mut cfg = RiskConfig::default();
+        cfg.risk_pct = d("0.5");
         cfg.max_position_usd = d("1000");
         cfg.max_leverage = d("10");
         cfg.max_total_exposure_usd = d("2000");
@@ -433,6 +434,14 @@ mod tests {
         assert_eq!(res.risk_usd, d("5.0"));
         assert_eq!(res.notional_usd, d("250.0"));
         assert_eq!(res.stop_distance, d("2"));
+    }
+
+    #[test]
+    fn safe_defaults_are_quarter_percent_one_open_two_percent_daily_loss() {
+        let cfg = RiskConfig::default();
+        assert_eq!(cfg.risk_pct, d("0.25"));
+        assert_eq!(cfg.max_open, 1);
+        assert_eq!(cfg.max_daily_loss_pct, d("2"));
     }
 
     #[test]
@@ -468,7 +477,7 @@ mod tests {
     #[test]
     fn below_min_qty_is_rejected() {
         let mut a = account();
-        a.symbol.min_qty = d("2.6"); // risk size is 2.5 (with max pos raised)
+        a.symbol.min_qty = d("2.6"); // risk size is 1.25 with the safe default risk %
         let mut cfg = RiskConfig::default();
         cfg.max_position_usd = d("1000");
         cfg.max_leverage = d("10");
@@ -552,9 +561,9 @@ mod tests {
     fn rule4_daily_loss_and_drawdown() {
         let cfg = RiskConfig::default();
         let mut a = account();
-        a.daily_pnl_pct = d("-3"); // max 3 => breach at -3
+        a.daily_pnl_pct = d("-2"); // max 2 => breach at -2
         assert_eq!(check(&long_signal(), &a, &cfg), Err(RejectReason::DailyLossLimit));
-        a.daily_pnl_pct = d("-2.99");
+        a.daily_pnl_pct = d("-1.99");
         a.drawdown_pct = d("6");
         assert_eq!(check(&long_signal(), &a, &cfg), Err(RejectReason::DrawdownLimit));
         a.drawdown_pct = d("5.99");
@@ -628,6 +637,7 @@ mod tests {
         a.symbol.min_notional = d("1");
         let s = signal(Side::Long, Entry::Market, "149", None);
         let mut cfg = RiskConfig::default();
+        cfg.risk_pct = d("0.5");
         cfg.max_position_usd = d("10000");
         cfg.max_leverage = d("10");
         cfg.max_total_exposure_usd = d("10000");
@@ -642,7 +652,7 @@ mod tests {
     #[test]
     fn small_mode_scales_risk_and_position_caps() {
         let cfg = RiskConfig::default().small(d("0.25"));
-        assert_eq!(cfg.risk_pct, d("0.125"));
+        assert_eq!(cfg.risk_pct, d("0.0625"));
         assert_eq!(cfg.max_position_usd, d("25"));
         assert_eq!(cfg.max_total_exposure_usd, d("75"));
     }

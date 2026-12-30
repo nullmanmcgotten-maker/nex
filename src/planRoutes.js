@@ -153,6 +153,16 @@ function createPlanRoutes({ plans, getCandles, tradeGuard, log } = {}) {
         return send(res, 405, { error: 'Method not allowed' });
       }
 
+      // POST /api/plans/{id}/preview — refresh engine sizing preview only
+      const mPreview = /^\/api\/plans\/([^/]+)\/preview$/.exec(p);
+      if (mPreview) {
+        if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+        const id = decodeId(mPreview[1]);
+        if (!id) return send(res, 400, { error: 'Invalid plan id' });
+        const out = await plans.refreshPreview(id);
+        return send(res, out.ok ? 200 : errorStatus(out), out);
+      }
+
       // POST /api/plans/{id}/approve | reject ; POST /api/plans/approve/{id} | reject/{id}
       let mApprove = /^\/api\/plans\/([^/]+)\/approve$/.exec(p);
       let mReject = /^\/api\/plans\/([^/]+)\/reject$/.exec(p);
