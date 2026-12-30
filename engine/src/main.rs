@@ -197,6 +197,8 @@ async fn run() -> Result<(), String> {
                             nexus_engine::ledger::TradeStatus::Unknown,
                             nexus_engine::ledger::TradeStatus::Filled,
                             nexus_engine::ledger::TradeStatus::Protected,
+                            nexus_engine::ledger::TradeStatus::Tp1Done,
+                            nexus_engine::ledger::TradeStatus::Tp2Done,
                         ])
                         .map(|v| v.is_empty())
                         .unwrap_or(true)

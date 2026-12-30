@@ -8,7 +8,8 @@
 //! - Order lookup by client id uses the `@{clientId}` order specifier.
 
 use super::{
-    AccountSnapshot, Fill, Order, Position, Rules, Venue, VenueError, VenueOrder, VenueOrderStatus, VenuePosition,
+    AccountSnapshot, Fill, Order, Position, ProtectiveKind, ProtectiveOrder, Rules, Venue, VenueError,
+    VenueOrder, VenueOrderStatus, VenuePosition,
 };
 use crate::executor::now_ms;
 use crate::signal::{dec_str::parse_decimal, Entry, Side};
@@ -55,6 +56,16 @@ pub fn forex_market_open(now_ms: i64) -> bool {
 
 fn fmt_dec(d: Decimal) -> String {
     d.normalize().to_string()
+}
+
+fn dependent_base(client_id: &str) -> Option<&str> {
+    let (base, tail) = client_id.rsplit_once('-')?;
+    let is_dep = tail == "s"
+        || tail == "t"
+        || tail == "p1"
+        || tail == "p2"
+        || tail.strip_prefix('s').map(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())).unwrap_or(false);
+    if is_dep { Some(base) } else { None }
 }
 
 /// Build the JSON body for `POST /v3/accounts/{account}/orders`.
@@ -520,8 +531,57 @@ impl Venue for OandaVenue {
         Ok(())
     }
 
+    async fn place_stop(&self, order: &ProtectiveOrder) -> Result<(), VenueError> {
+        let inst = normalize_instrument(&order.symbol);
+        let base = order.client_id.rsplit_once('-').map(|(b, _)| b).unwrap_or(&order.client_id);
+        let path = format!("/v3/accounts/{{acct}}/trades/%40{base}/orders");
+        let body = json!({
+            "stopLoss": {
+                "price": fmt_dec(order.trigger),
+                "timeInForce": "GTC",
+                "clientExtensions": { "id": order.client_id }
+            }
+        });
+        let _ = inst;
+        let res = self.request("PUT", &path, &[], Some(body)).await
+            .map_err(|e| VenueError::ProtectionFailed(format!("stop update: {e}")))?;
+        if let Some(msg) = res.get("errorMessage").and_then(|x| x.as_str()) {
+            return Err(VenueError::ProtectionFailed(msg.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn place_take_profit(&self, order: &ProtectiveOrder) -> Result<(), VenueError> {
+        let inst = normalize_instrument(&order.symbol);
+        let base = order.client_id.rsplit_once('-').map(|(b, _)| b).unwrap_or(&order.client_id);
+        let path = format!("/v3/accounts/{{acct}}/trades/%40{base}/orders");
+        let body = match order.kind {
+            ProtectiveKind::TakeProfitMarket => json!({
+                "takeProfit": {
+                    "price": fmt_dec(order.trigger),
+                    "timeInForce": "GTC",
+                    "clientExtensions": { "id": order.client_id }
+                }
+            }),
+            ProtectiveKind::StopMarket => json!({
+                "stopLoss": {
+                    "price": fmt_dec(order.trigger),
+                    "timeInForce": "GTC",
+                    "clientExtensions": { "id": order.client_id }
+                }
+            }),
+        };
+        let _ = inst;
+        let res = self.request("PUT", &path, &[], Some(body)).await
+            .map_err(|e| VenueError::ProtectionFailed(format!("take-profit update: {e}")))?;
+        if let Some(msg) = res.get("errorMessage").and_then(|x| x.as_str()) {
+            return Err(VenueError::ProtectionFailed(msg.to_string()));
+        }
+        Ok(())
+    }
+
     async fn find_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError> {
-        if client_id.ends_with("-s") || client_id.ends_with("-t") {
+        if dependent_base(client_id).is_some() {
             return self.find_dependent_order(client_id).await;
         }
         let path = format!("/v3/accounts/{{acct}}/orders/%40{client_id}");
@@ -567,10 +627,9 @@ impl Venue for OandaVenue {
     }
 
     async fn cancel_order(&self, client_id: &str) -> Result<(), VenueError> {
-        if client_id.ends_with("-s") || client_id.ends_with("-t") {
-            let base = client_id.trim_end_matches("-s").trim_end_matches("-t");
+        if let Some(base) = dependent_base(client_id) {
             let path = format!("/v3/accounts/{{acct}}/trades/%40{base}/orders");
-            let body = if client_id.ends_with("-s") {
+            let body = if client_id.ends_with("-s") || client_id.rsplit_once('-').map(|(_, t)| t.starts_with('s')).unwrap_or(false) {
                 json!({ "stopLoss": null })
             } else {
                 json!({ "takeProfit": null })

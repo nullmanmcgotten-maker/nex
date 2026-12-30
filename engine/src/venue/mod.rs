@@ -111,6 +111,27 @@ pub struct Position {
     pub take_profit: Option<Decimal>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectiveKind {
+    StopMarket,
+    TakeProfitMarket,
+}
+
+/// A single reduce-only conditional exit order. `side` is the position side
+/// (the venue adapter sends the opposite side), `trigger` is the stop/target price.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProtectiveOrder {
+    pub client_id: String,
+    pub symbol: String,
+    pub side: Side,
+    pub kind: ProtectiveKind,
+    #[serde(with = "crate::signal::dec_str")]
+    pub qty: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub trigger: Decimal,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VenueOrder {
     pub client_id: String,
@@ -159,6 +180,10 @@ pub trait Venue: Send + Sync {
     async fn account(&self) -> Result<AccountSnapshot, VenueError>;
     async fn place_entry(&self, order: &Order) -> Result<Fill, VenueError>;
     async fn place_protection(&self, pos: &Position) -> Result<(), VenueError>;
+    /// Place one reduce-only stop order. Must not cancel any existing stop.
+    async fn place_stop(&self, order: &ProtectiveOrder) -> Result<(), VenueError>;
+    /// Place one reduce-only take-profit order (used for TP1/TP2 partial exits).
+    async fn place_take_profit(&self, order: &ProtectiveOrder) -> Result<(), VenueError>;
     async fn find_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError>;
     /// Cancel one working order (or dependent protection order) by client id.
     /// Idempotent: an order that is already gone or already terminal is not an error.

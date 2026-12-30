@@ -21,6 +21,8 @@ pub enum TradeStatus {
     Unknown,
     Filled,
     Protected,
+    Tp1Done,
+    Tp2Done,
     Closed,
     Failed,
     Shadow,
@@ -37,6 +39,8 @@ impl TradeStatus {
             TradeStatus::Unknown => "UNKNOWN",
             TradeStatus::Filled => "FILLED",
             TradeStatus::Protected => "PROTECTED",
+            TradeStatus::Tp1Done => "TP1_DONE",
+            TradeStatus::Tp2Done => "TP2_DONE",
             TradeStatus::Closed => "CLOSED",
             TradeStatus::Failed => "FAILED",
             TradeStatus::Shadow => "SHADOW",
@@ -52,6 +56,8 @@ impl TradeStatus {
             "UNKNOWN" => Some(TradeStatus::Unknown),
             "FILLED" => Some(TradeStatus::Filled),
             "PROTECTED" => Some(TradeStatus::Protected),
+            "TP1_DONE" => Some(TradeStatus::Tp1Done),
+            "TP2_DONE" => Some(TradeStatus::Tp2Done),
             "CLOSED" => Some(TradeStatus::Closed),
             "FAILED" => Some(TradeStatus::Failed),
             "SHADOW" => Some(TradeStatus::Shadow),
@@ -63,6 +69,120 @@ impl TradeStatus {
 
 fn opt_dec(s: Option<String>) -> Option<Decimal> {
     s.and_then(|v| Decimal::from_str(&v).ok())
+}
+
+fn ex_split() -> Vec<u32> { vec![40, 30, 30] }
+fn ex_mode() -> String { "atr".into() }
+fn ex_mult() -> Decimal { Decimal::new(15, 1) }
+
+/// Persistent state for tiered exits (TP1 40%, TP2 30%, trailing runner 30%).
+/// Stored as one JSON column so old ledgers migrate with a single ALTER TABLE.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExitState {
+    #[serde(default)]
+    pub trail: bool,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub tp1: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub tp2: Option<Decimal>,
+    #[serde(default = "ex_split")]
+    pub split: Vec<u32>,
+    #[serde(default = "ex_mode")]
+    pub trail_mode: String,
+    #[serde(default = "ex_mult", with = "crate::signal::dec_str")]
+    pub trail_atr_mult: Decimal,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub trail_atr: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub trail_pct: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub trail_swing_step: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub tp1_qty: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub tp2_qty: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub runner_qty: Option<Decimal>,
+    #[serde(default)]
+    pub parts_merged: bool,
+    #[serde(default)]
+    pub tp1_filled_at: Option<i64>,
+    #[serde(default)]
+    pub tp2_filled_at: Option<i64>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub tp1_exit_price: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub tp2_exit_price: Option<Decimal>,
+    #[serde(default)]
+    pub stop_client_id: Option<String>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub stop_qty: Option<Decimal>,
+    #[serde(default)]
+    pub stop_seq: u32,
+    #[serde(default)]
+    pub orphan_stops: Vec<String>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub initial_stop: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub high_watermark: Option<Decimal>,
+    #[serde(default, with = "crate::signal::dec_opt_str")]
+    pub low_watermark: Option<Decimal>,
+}
+
+impl Default for ExitState {
+    fn default() -> Self {
+        Self {
+            trail: false,
+            tp1: None,
+            tp2: None,
+            split: ex_split(),
+            trail_mode: ex_mode(),
+            trail_atr_mult: ex_mult(),
+            trail_atr: None,
+            trail_pct: None,
+            trail_swing_step: None,
+            tp1_qty: None,
+            tp2_qty: None,
+            runner_qty: None,
+            parts_merged: false,
+            tp1_filled_at: None,
+            tp2_filled_at: None,
+            tp1_exit_price: None,
+            tp2_exit_price: None,
+            stop_client_id: None,
+            stop_qty: None,
+            stop_seq: 0,
+            orphan_stops: Vec::new(),
+            initial_stop: None,
+            high_watermark: None,
+            low_watermark: None,
+        }
+    }
+}
+
+impl ExitState {
+    pub fn from_signal(s: &Signal) -> Self {
+        let mut e = ExitState::default();
+        e.trail = s.trail;
+        e.tp1 = s.tp1;
+        e.tp2 = s.tp2;
+        e.split = s.split.clone();
+        e.trail_mode = s.trail_mode.clone();
+        e.trail_atr_mult = s.trail_atr_mult;
+        e.trail_atr = s.trail_atr;
+        e.trail_pct = s.trail_pct;
+        e.trail_swing_step = s.trail_swing_step;
+        e.initial_stop = Some(s.stop);
+        e
+    }
+}
+
+fn encode_exit(e: &ExitState) -> String {
+    serde_json::to_string(e).unwrap_or_else(|_| "{}".into())
+}
+
+fn decode_exit(raw: Option<String>) -> ExitState {
+    raw.and_then(|s| serde_json::from_str::<ExitState>(&s).ok()).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,6 +221,8 @@ pub struct Trade {
     pub fill_at: Option<i64>,
     pub closed_at: Option<i64>,
     pub expires_at: i64,
+    #[serde(default)]
+    pub exit: ExitState,
 }
 
 impl Trade {
@@ -108,10 +230,31 @@ impl Trade {
         format!("{}-e", self.client_id_base)
     }
     pub fn stop_client_id(&self) -> String {
-        format!("{}-s", self.client_id_base)
+        self.exit
+            .stop_client_id
+            .clone()
+            .unwrap_or_else(|| format!("{}-s", self.client_id_base))
     }
     pub fn tp_client_id(&self) -> String {
         format!("{}-t", self.client_id_base)
+    }
+    pub fn tp1_client_id(&self) -> String {
+        format!("{}-p1", self.client_id_base)
+    }
+    pub fn tp2_client_id(&self) -> String {
+        format!("{}-p2", self.client_id_base)
+    }
+    pub fn is_tiered(&self) -> bool {
+        self.exit.trail
+    }
+    pub fn is_open(&self) -> bool {
+        matches!(
+            self.status,
+            TradeStatus::Filled
+                | TradeStatus::Protected
+                | TradeStatus::Tp1Done
+                | TradeStatus::Tp2Done
+        )
     }
 }
 
@@ -125,7 +268,7 @@ pub struct AuditRow {
     pub reason: Option<String>,
 }
 
-const TRADE_COLS: &str = "id, source, venue, symbol, side, entry_type, entry_price, stop, take_profit, qty, status, mode, reason, client_id_base, filled_qty, avg_fill_price, exit_price, realized_pnl, created_at, updated_at, candle_close_at, signal_at, order_sent_at, fill_at, closed_at, expires_at";
+const TRADE_COLS: &str = "id, source, venue, symbol, side, entry_type, entry_price, stop, take_profit, qty, status, mode, reason, client_id_base, filled_qty, avg_fill_price, exit_price, realized_pnl, created_at, updated_at, candle_close_at, signal_at, order_sent_at, fill_at, closed_at, expires_at, exit_state";
 
 fn row_to_trade(row: &rusqlite::Row<'_>) -> SqlResult<Trade> {
     let side_s: String = row.get(4)?;
@@ -166,6 +309,7 @@ fn row_to_trade(row: &rusqlite::Row<'_>) -> SqlResult<Trade> {
         fill_at: row.get(23)?,
         closed_at: row.get(24)?,
         expires_at: row.get(25)?,
+        exit: decode_exit(row.get(26)?),
     })
 }
 
@@ -176,9 +320,9 @@ fn ds(d: Decimal) -> String {
 fn allowed_field(col: &str) -> bool {
     matches!(
         col,
-        "qty" | "filled_qty" | "avg_fill_price" | "exit_price" | "realized_pnl"
+        "qty" | "filled_qty" | "avg_fill_price" | "exit_price" | "realized_pnl" | "stop"
             | "order_sent_at" | "fill_at" | "closed_at" | "reason" | "client_id_base" | "mode"
-            | "expires_at"
+            | "expires_at" | "exit_state"
     )
 }
 
@@ -232,7 +376,8 @@ impl Ledger {
               order_sent_at INTEGER,
               fill_at INTEGER,
               closed_at INTEGER,
-              expires_at INTEGER NOT NULL
+              expires_at INTEGER NOT NULL,
+              exit_state TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
             CREATE INDEX IF NOT EXISTS idx_trades_source ON trades(source);
@@ -257,6 +402,23 @@ impl Ledger {
             );
             "#,
         )?;
+        // Migrate older ledgers that predate Phase 4 tiered exits.
+        let has_exit_col: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(trades)")?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(r) = rows.next()? {
+                let name: String = r.get(1)?;
+                if name == "exit_state" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_exit_col {
+            conn.execute("ALTER TABLE trades ADD COLUMN exit_state TEXT", [])?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -274,9 +436,10 @@ impl Ledger {
             crate::signal::Entry::Market => ("market", None),
             crate::signal::Entry::Limit { price } => ("limit", Some(ds(*price))),
         };
+        let exit_json = encode_exit(&ExitState::from_signal(s));
         let n = tx.execute(
-            "INSERT OR IGNORE INTO trades (id, source, venue, symbol, side, entry_type, entry_price, stop, take_profit, qty, status, mode, reason, client_id_base, created_at, updated_at, candle_close_at, signal_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '0', 'RECEIVED', ?10, 'signal received', ?11, ?12, ?13, ?14, ?13, ?15)",
+            "INSERT OR IGNORE INTO trades (id, source, venue, symbol, side, entry_type, entry_price, stop, take_profit, qty, status, mode, reason, client_id_base, created_at, updated_at, candle_close_at, signal_at, expires_at, exit_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '0', 'RECEIVED', ?10, 'signal received', ?11, ?12, ?13, ?14, ?13, ?15, ?16)",
             params![
                 s.id,
                 s.source,
@@ -292,7 +455,8 @@ impl Ledger {
                 s.created_at,
                 now,
                 s.candle_close_at,
-                s.expires_at
+                s.expires_at,
+                exit_json
             ],
         )?;
         if n == 1 {
@@ -514,6 +678,15 @@ mod tests {
             created_at: 1000,
             expires_at: 2000,
             candle_close_at: None,
+            trail: false,
+            tp1: None,
+            tp2: None,
+            split: vec![40, 30, 30],
+            trail_mode: "atr".into(),
+            trail_atr_mult: Decimal::new(15, 1),
+            trail_atr: None,
+            trail_pct: None,
+            trail_swing_step: None,
         }
     }
 

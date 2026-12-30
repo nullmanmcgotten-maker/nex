@@ -298,6 +298,18 @@ pub fn check(signal: &Signal, account: &AccountState, cfg: &RiskConfig) -> Resul
             return Err(RejectReason::TakeProfitOnWrongSide);
         }
     }
+    if signal.trail {
+        for tp in [signal.tp1, signal.tp2].into_iter().flatten() {
+            if (tp - entry_ref) * d <= Decimal::ZERO {
+                return Err(RejectReason::TakeProfitOnWrongSide);
+            }
+        }
+        if let (Some(tp1), Some(tp2)) = (signal.tp1, signal.tp2) {
+            if (tp2 - tp1) * d <= Decimal::ZERO {
+                return Err(RejectReason::TakeProfitOnWrongSide);
+            }
+        }
+    }
 
     // 4. daily loss and drawdown limits
     if cfg.max_daily_loss_pct > Decimal::ZERO && account.daily_pnl_pct <= -cfg.max_daily_loss_pct {
@@ -390,6 +402,15 @@ mod tests {
             created_at: 999_000,
             expires_at: 2_000_000,
             candle_close_at: None,
+            trail: false,
+            tp1: None,
+            tp2: None,
+            split: vec![40, 30, 30],
+            trail_mode: "atr".into(),
+            trail_atr_mult: Decimal::new(15, 1),
+            trail_atr: None,
+            trail_pct: None,
+            trail_swing_step: None,
         }
     }
 

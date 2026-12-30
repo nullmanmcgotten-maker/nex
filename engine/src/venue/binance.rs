@@ -5,7 +5,8 @@
 //! Client order ids are deterministic, so unknown entries are looked up by client id.
 
 use super::{
-    AccountSnapshot, Fill, Order, Position, Rules, Venue, VenueError, VenueOrder, VenueOrderStatus, VenuePosition,
+    AccountSnapshot, Fill, Order, Position, ProtectiveKind, ProtectiveOrder, Rules, Venue, VenueError,
+    VenueOrder, VenueOrderStatus, VenuePosition,
 };
 use crate::executor::now_ms;
 use crate::risk::round_to_step;
@@ -441,6 +442,42 @@ impl BinanceVenue {
             Err(e) => Err(e),
         }
     }
+
+    async fn place_conditional(&self, order: &ProtectiveOrder) -> Result<(), VenueError> {
+        let info = self.symbol_info(&order.symbol).await?;
+        let exit_side = match order.side {
+            Side::Long => "SELL",
+            Side::Short => "BUY",
+        };
+        let kind = match order.kind {
+            ProtectiveKind::StopMarket => "STOP_MARKET",
+            ProtectiveKind::TakeProfitMarket => "TAKE_PROFIT_MARKET",
+        };
+        let trigger = round_to_step(order.trigger, info.tick_size);
+        let params = algo_order_params(&order.symbol, exit_side, kind, order.qty, trigger, &order.client_id);
+        if let Err(e) = self.request("POST", "/fapi/v1/algoOrder", params, true).await {
+            let duplicate = e.to_string().to_lowercase().contains("duplicate") || e.to_string().contains("-4116");
+            let exists = if duplicate { self.find_algo_order(&order.client_id).await.ok().flatten().is_some() } else { false };
+            if !exists {
+                return Err(VenueError::ProtectionFailed(format!("{kind} algo order failed: {e}")));
+            }
+        }
+        self.remember_symbol(&order.client_id, &order.symbol);
+        Ok(())
+    }
+}
+
+/// Deterministic exit client ids use suffixes `-s`, `-s1`, ..., `-p1`, `-p2`, `-t`.
+/// They live on the Algo Order endpoint, unlike entries (`-e`) on `/fapi/v1/order`.
+fn is_algo_client_id(client_id: &str) -> bool {
+    let Some((_, tail)) = client_id.rsplit_once('-') else { return false };
+    if tail == "s" || tail == "t" || tail == "p1" || tail == "p2" {
+        return true;
+    }
+    if let Some(rest) = tail.strip_prefix('s') {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
 }
 
 fn is_unknown_order(msg: &str) -> bool {
@@ -578,6 +615,14 @@ impl Venue for BinanceVenue {
         Ok(())
     }
 
+    async fn place_stop(&self, order: &ProtectiveOrder) -> Result<(), VenueError> {
+        self.place_conditional(order).await
+    }
+
+    async fn place_take_profit(&self, order: &ProtectiveOrder) -> Result<(), VenueError> {
+        self.place_conditional(order).await
+    }
+
     async fn find_order(&self, client_id: &str) -> Result<Option<VenueOrder>, VenueError> {
         let symbol = match self.symbols_by_client.lock().unwrap().get(client_id).cloned() {
             Some(s) => s,
@@ -609,7 +654,7 @@ impl Venue for BinanceVenue {
             Some(s) => s,
             None => return Ok(()),
         };
-        if client_id.ends_with("-s") || client_id.ends_with("-t") {
+        if is_algo_client_id(client_id) {
             return self.cancel_algo_order(&symbol, client_id).await;
         }
         let params = vec![

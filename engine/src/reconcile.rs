@@ -2,7 +2,7 @@
 //! The reconciler runs on its own timer, separate from the risk watcher: it looks up
 //! SENDING/UNKNOWN entries by client id and protects anything that filled but was not protected.
 
-use crate::executor::{now_ms, Engine, EngineError};
+use crate::executor::{break_even_price, now_ms, trail_stop_price, Engine, EngineError};
 use crate::ledger::TradeStatus;
 use crate::modes::demote_on_breach;
 use crate::signal::dec_str::parse_decimal;
@@ -57,10 +57,18 @@ impl Engine {
                     Err(e) => report.errors.push(format!("protect {}: {e}", trade.id)),
                 }
             }
-            let protected = self.ledger.by_status(&[TradeStatus::Protected])?;
-            for trade in protected {
+            let open = self.ledger.by_status(&[
+                TradeStatus::Protected,
+                TradeStatus::Tp1Done,
+                TradeStatus::Tp2Done,
+            ])?;
+            for trade in open {
                 report.checked += 1;
-                self.recheck_protected(&trade, &mut report).await?;
+                if trade.is_tiered() {
+                    self.recheck_tiered(&trade, &mut report).await?;
+                } else if trade.status == TradeStatus::Protected {
+                    self.recheck_protected(&trade, &mut report).await?;
+                }
             }
         }
         Ok(report)
@@ -393,13 +401,538 @@ impl Engine {
         Ok(())
     }
 
+    /// Reconcile a tiered-exit trade through Protected -> TP1_Done -> TP2_Done -> Closed.
+    /// All transitions are idempotent and every step is recoverable from the ledger after restart.
+    async fn recheck_tiered(
+        &self,
+        trade: &crate::ledger::Trade,
+        report: &mut ReconcileReport,
+    ) -> Result<(), EngineError> {
+        let stop_cid = trade.stop_client_id();
+        let tp1_cid = trade.tp1_client_id();
+        let tp2_cid = trade.tp2_client_id();
+        for cid in [&stop_cid, &tp1_cid, &tp2_cid] {
+            self.venue.remember_symbol(cid, &trade.symbol);
+        }
+        // Best-effort cleanup of old stops left behind by a failed cancel.
+        for orphan in trade.exit.orphan_stops.clone() {
+            self.venue.remember_symbol(&orphan, &trade.symbol);
+            if self.venue.cancel_order(&orphan).await.is_ok() {
+                let mut ex = trade.exit.clone();
+                ex.orphan_stops.retain(|c| c != &orphan);
+                let _ = self.ledger.patch(
+                    &trade.id,
+                    &[("exit_state", Some(serde_json::to_string(&ex).unwrap_or_else(|_| "{}".into())))],
+                    now_ms(),
+                );
+            }
+        }
+        let stop = match self.venue.find_order(&stop_cid).await {
+            Ok(v) => v,
+            Err(e) => {
+                report.errors.push(format!("tiered stop lookup {}: {e}", trade.id));
+                return Ok(());
+            }
+        };
+        if let Some(s) = &stop {
+            if order_filled(s) {
+                return self.finish_tiered_close(trade, s, "tiered stop-loss/trailing stop filled", report).await;
+            }
+        }
+        match trade.status {
+            TradeStatus::Protected => self.tiered_protected(trade, report).await,
+            TradeStatus::Tp1Done => self.tiered_after_tp1(trade, report).await,
+            TradeStatus::Tp2Done => self.tiered_runner(trade, report).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn tiered_protected(
+        &self,
+        trade: &crate::ledger::Trade,
+        report: &mut ReconcileReport,
+    ) -> Result<(), EngineError> {
+        let exit = trade.exit.clone();
+        let total = trade.filled_qty.unwrap_or(trade.qty);
+        let tp1_qty = exit.tp1_qty.unwrap_or(Decimal::ZERO);
+        let tp2_qty = exit.tp2_qty.unwrap_or(Decimal::ZERO);
+        let entry = trade.avg_fill_price.unwrap_or(Decimal::ZERO);
+
+        let tp1 = if tp1_qty > Decimal::ZERO {
+            match self.venue.find_order(&trade.tp1_client_id()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    report.errors.push(format!("tiered TP1 lookup {}: {e}", trade.id));
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        let tp2 = if tp2_qty > Decimal::ZERO {
+            match self.venue.find_order(&trade.tp2_client_id()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    report.errors.push(format!("tiered TP2 lookup {}: {e}", trade.id));
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+
+        // TP1 filled: book the partial, move to TP1_Done and move the stop to break-even.
+        if tp1.as_ref().map(order_filled).unwrap_or(false) && tp1_qty > Decimal::ZERO {
+            let fill = tp1.as_ref().unwrap();
+            let px = if fill.avg_price > Decimal::ZERO { fill.avg_price } else { exit.tp1.unwrap_or(entry) };
+            let now = now_ms();
+            let mut ex = exit.clone();
+            ex.tp1_filled_at = Some(now);
+            ex.tp1_exit_price = Some(px);
+            let pnl = pnl_add(trade, tp1_qty, px);
+            let reason = format!(
+                "reconcile: TP1 filled qty={} at {}; stop moving to break-even",
+                tp1_qty.normalize(), px.normalize()
+            );
+            let ok = self.ledger.transition(
+                &trade.id,
+                &[TradeStatus::Protected],
+                TradeStatus::Tp1Done,
+                Some(&reason),
+                now,
+                &[
+                    ("exit_state", Some(serde_json::to_string(&ex).unwrap_or_else(|_| "{}".into()))),
+                    ("realized_pnl", Some(pnl.normalize().to_string())),
+                ],
+            )?;
+            if ok {
+                let after = self.ledger.get(&trade.id)?.unwrap();
+                let remaining = (total - tp1_qty).normalize();
+                self.ensure_tiered_stop(
+                    &after,
+                    break_even_price(entry),
+                    remaining,
+                    "reconcile: break-even stop after TP1",
+                    report,
+                ).await?;
+            }
+            return Ok(());
+        }
+        // If TP1 was skipped because it was below the minimum, a TP2 fill advances directly.
+        if tp1_qty <= Decimal::ZERO && tp2.as_ref().map(order_filled).unwrap_or(false) && tp2_qty > Decimal::ZERO {
+            let fill = tp2.as_ref().unwrap();
+            let px = if fill.avg_price > Decimal::ZERO { fill.avg_price } else { exit.tp2.unwrap_or(entry) };
+            let now = now_ms();
+            let mut ex = exit.clone();
+            ex.tp2_filled_at = Some(now);
+            ex.tp2_exit_price = Some(px);
+            let pnl = pnl_add(trade, tp2_qty, px);
+            let reason = format!("reconcile: TP2 filled qty={} at {} (TP1 merged)", tp2_qty.normalize(), px.normalize());
+            let ok = self.ledger.transition(
+                &trade.id,
+                &[TradeStatus::Protected],
+                TradeStatus::Tp2Done,
+                Some(&reason),
+                now,
+                &[
+                    ("exit_state", Some(serde_json::to_string(&ex).unwrap_or_else(|_| "{}".into()))),
+                    ("realized_pnl", Some(pnl.normalize().to_string())),
+                ],
+            )?;
+            if ok {
+                let after = self.ledger.get(&trade.id)?.unwrap();
+                self.start_runner_trail(&after, px, report).await?;
+            }
+            return Ok(());
+        }
+
+        // Missing/terminal TP orders that did not fill are re-placed (stop is already in place).
+        if tp1_qty > Decimal::ZERO {
+            let needs = tp1.as_ref().map(|o| !order_filled(o) && o.status.is_terminal_failure()).unwrap_or(true);
+            if needs {
+                self.place_tiered_tp(trade, true, report).await;
+            }
+        }
+        if tp2_qty > Decimal::ZERO {
+            let needs = tp2.as_ref().map(|o| !order_filled(o) && o.status.is_terminal_failure()).unwrap_or(true);
+            if needs {
+                self.place_tiered_tp(trade, false, report).await;
+            }
+        }
+
+        // Stop must remain active for the whole filled quantity; repair if missing.
+        self.ensure_tiered_stop(trade, trade.stop, total, "reconcile: stop was missing; re-placed", report).await
+    }
+
+    async fn tiered_after_tp1(
+        &self,
+        trade: &crate::ledger::Trade,
+        report: &mut ReconcileReport,
+    ) -> Result<(), EngineError> {
+        let exit = trade.exit.clone();
+        let total = trade.filled_qty.unwrap_or(trade.qty);
+        let tp1_qty = exit.tp1_qty.unwrap_or(Decimal::ZERO);
+        let tp2_qty = exit.tp2_qty.unwrap_or(Decimal::ZERO);
+        let runner_qty = exit.runner_qty.unwrap_or(Decimal::ZERO);
+        let entry = trade.avg_fill_price.unwrap_or(Decimal::ZERO);
+        let remaining = (total - tp1_qty).normalize();
+
+        let tp2 = if tp2_qty > Decimal::ZERO {
+            match self.venue.find_order(&trade.tp2_client_id()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    report.errors.push(format!("tiered TP2 lookup {}: {e}", trade.id));
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+
+        if tp2.as_ref().map(order_filled).unwrap_or(false) && tp2_qty > Decimal::ZERO {
+            let fill = tp2.as_ref().unwrap();
+            let px = if fill.avg_price > Decimal::ZERO { fill.avg_price } else { exit.tp2.unwrap_or(entry) };
+            let now = now_ms();
+            let mut ex = exit.clone();
+            ex.tp2_filled_at = Some(now);
+            ex.tp2_exit_price = Some(px);
+            let pnl = pnl_add(trade, tp2_qty, px);
+            let reason = format!(
+                "reconcile: TP2 filled qty={} at {}; starting trailing stop on runner qty={}",
+                tp2_qty.normalize(), px.normalize(), runner_qty.normalize()
+            );
+            let ok = self.ledger.transition(
+                &trade.id,
+                &[TradeStatus::Tp1Done],
+                TradeStatus::Tp2Done,
+                Some(&reason),
+                now,
+                &[
+                    ("exit_state", Some(serde_json::to_string(&ex).unwrap_or_else(|_| "{}".into()))),
+                    ("realized_pnl", Some(pnl.normalize().to_string())),
+                ],
+            )?;
+            if ok {
+                let after = self.ledger.get(&trade.id)?.unwrap();
+                self.start_runner_trail(&after, px, report).await?;
+            }
+            return Ok(());
+        }
+
+        // TP2 missing and not filled: re-place it.
+        if tp2_qty > Decimal::ZERO {
+            let needs = tp2.as_ref().map(|o| !order_filled(o) && o.status.is_terminal_failure()).unwrap_or(true);
+            if needs {
+                self.place_tiered_tp(trade, false, report).await;
+            }
+        }
+        // Start the runner trail immediately when there is no TP2 order (merged away).
+        if tp2_qty <= Decimal::ZERO && runner_qty > Decimal::ZERO {
+            return self.start_runner_trail(trade, entry, report).await;
+        }
+        // Keep the stop at break-even for the remaining quantity (also repairs a missing stop).
+        self.ensure_tiered_stop(
+            trade,
+            break_even_price(entry),
+            remaining,
+            "reconcile: restoring break-even stop after TP1",
+            report,
+        ).await
+    }
+
+    async fn tiered_runner(
+        &self,
+        trade: &crate::ledger::Trade,
+        report: &mut ReconcileReport,
+    ) -> Result<(), EngineError> {
+        let exit = trade.exit.clone();
+        let runner_qty = exit.runner_qty.unwrap_or(Decimal::ZERO);
+        if runner_qty <= Decimal::ZERO {
+            let now = now_ms();
+            let _ = self.ledger.transition(
+                &trade.id,
+                &[TradeStatus::Tp2Done],
+                TradeStatus::Closed,
+                Some("reconcile: no runner quantity left; closing ledger"),
+                now,
+                &[("closed_at", Some(now.to_string()))],
+            );
+            return Ok(());
+        }
+        // Mark-to-market using the latest venue price updates the watermark.
+        let price = match self.venue.rules(&trade.symbol).await {
+            Ok(r) if r.last_price > Decimal::ZERO => Some(r.last_price),
+            _ => None,
+        };
+        let mut ex = exit.clone();
+        if let Some(p) = price {
+            match trade.side {
+                crate::signal::Side::Long => {
+                    if ex.high_watermark.map(|h| p > h).unwrap_or(true) {
+                        ex.high_watermark = Some(p);
+                    }
+                }
+                crate::signal::Side::Short => {
+                    if ex.low_watermark.map(|l| p < l).unwrap_or(true) {
+                        ex.low_watermark = Some(p);
+                    }
+                }
+            }
+        }
+        let watermark = match trade.side {
+            crate::signal::Side::Long => ex.high_watermark,
+            crate::signal::Side::Short => ex.low_watermark,
+        };
+        let desired = watermark.and_then(|w| trail_stop_price(trade, w)).unwrap_or(trade.stop);
+        if serde_json::to_string(&ex).ok() != serde_json::to_string(&trade.exit).ok() {
+            let _ = self.ledger.patch(
+                &trade.id,
+                &[("exit_state", Some(serde_json::to_string(&ex).unwrap_or_else(|_| "{}".into())))],
+                now_ms(),
+            )?;
+        }
+        let latest = self.ledger.get(&trade.id)?.unwrap_or_else(|| trade.clone());
+        self.ensure_tiered_stop(
+            &latest,
+            desired,
+            runner_qty,
+            "reconcile: trailing stop updated",
+            report,
+        ).await
+    }
+
+    /// Ensure a stop at `desired` for `qty` is live. Places and confirms a new stop
+    /// before cancelling the old one. If the current stop is already active and at the
+    /// desired price/quantity, nothing is sent. Never widens the stop.
+    async fn ensure_tiered_stop(
+        &self,
+        trade: &crate::ledger::Trade,
+        desired: Decimal,
+        qty: Decimal,
+        reason: &str,
+        report: &mut ReconcileReport,
+    ) -> Result<(), EngineError> {
+        if qty <= Decimal::ZERO {
+            return Ok(());
+        }
+        let dir = trade.side.dir();
+        let target = if (desired - trade.stop) * dir > Decimal::ZERO { desired } else { trade.stop };
+        let cid = trade.stop_client_id();
+        self.venue.remember_symbol(&cid, &trade.symbol);
+        let current = match self.venue.find_order(&cid).await {
+            Ok(v) => v,
+            Err(e) => {
+                report.errors.push(format!("tiered stop check {}: {e}", trade.id));
+                return Ok(());
+            }
+        };
+        let active = current
+            .as_ref()
+            .map(|o| !order_filled(o) && !o.status.is_terminal_failure())
+            .unwrap_or(false);
+        if active {
+            let qty_ok = trade.exit.stop_qty.map(|q| q == qty.normalize()).unwrap_or(false);
+            // Already at the exact target price and quantity: no order needed.
+            if target == trade.stop && qty_ok {
+                return Ok(());
+            }
+            if let Err(e) = self.move_stop(trade, target, qty, reason).await {
+                report.errors.push(format!("move stop {}: {e}", trade.id));
+            } else {
+                report.protected += 1;
+            }
+            return Ok(());
+        }
+        // Current stop is missing/canceled: place a fresh one at the safe target price.
+        let mut ex = trade.exit.clone();
+        let next_seq = ex.stop_seq + 1;
+        let new_cid = format!("{}-s{}", trade.client_id_base, next_seq);
+        let order = crate::venue::ProtectiveOrder {
+            client_id: new_cid.clone(),
+            symbol: trade.symbol.clone(),
+            side: trade.side,
+            kind: crate::venue::ProtectiveKind::StopMarket,
+            qty: qty.normalize(),
+            trigger: target,
+        };
+        self.venue.remember_symbol(&new_cid, &trade.symbol);
+        match self.venue.place_stop(&order).await {
+            Ok(()) => {
+                let now = now_ms();
+                ex.stop_seq = next_seq;
+                ex.stop_client_id = Some(new_cid.clone());
+                ex.stop_qty = Some(qty.normalize());
+                let _ = self.ledger.patch(
+                    &trade.id,
+                    &[
+                        ("stop", Some(target.normalize().to_string())),
+                        ("exit_state", Some(serde_json::to_string(&ex).unwrap_or_else(|_| "{}".into()))),
+                        ("reason", Some(format!("{reason} (re-placed stop)"))),
+                    ],
+                    now,
+                )?;
+                report.protected += 1;
+            }
+            Err(pe) => {
+                // No live stop: close immediately rather than leave the position unprotected.
+                let now = now_ms();
+                match self.venue.close(&trade.symbol).await {
+                    Ok(()) => {
+                        let why = format!("reconcile: stop missing and re-protect failed ({pe}); position closed");
+                        if self.ledger.transition(
+                            &trade.id,
+                            &[trade.status],
+                            TradeStatus::Closed,
+                            Some(&why),
+                            now,
+                            &[("closed_at", Some(now.to_string()))],
+                        )? {
+                            report.closed += 1;
+                        }
+                    }
+                    Err(ce) => {
+                        report.errors.push(format!("close {} after missing stop for {}: {ce}", trade.symbol, trade.id));
+                        let _ = self.ledger.patch(
+                            &trade.id,
+                            &[("reason", Some(format!("STOP MISSING ({pe}); CLOSE FAILED ({ce}) — reconciler retrying")))],
+                            now,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn place_tiered_tp(
+        &self,
+        trade: &crate::ledger::Trade,
+        first: bool,
+        report: &mut ReconcileReport,
+    ) {
+        let cid = if first { trade.tp1_client_id() } else { trade.tp2_client_id() };
+        let qty = if first { trade.exit.tp1_qty.unwrap_or(Decimal::ZERO) } else { trade.exit.tp2_qty.unwrap_or(Decimal::ZERO) };
+        let trigger = if first { trade.exit.tp1.unwrap_or(Decimal::ZERO) } else { trade.exit.tp2.unwrap_or(Decimal::ZERO) };
+        if qty <= Decimal::ZERO || trigger <= Decimal::ZERO {
+            return;
+        }
+        self.venue.remember_symbol(&cid, &trade.symbol);
+        let order = crate::venue::ProtectiveOrder {
+            client_id: cid,
+            symbol: trade.symbol.clone(),
+            side: trade.side,
+            kind: crate::venue::ProtectiveKind::TakeProfitMarket,
+            qty: qty.normalize(),
+            trigger,
+        };
+        if let Err(e) = self.venue.place_take_profit(&order).await {
+            report.errors.push(format!("re-place {} for {}: {e}", if first { "TP1" } else { "TP2" }, trade.id));
+        } else {
+            report.protected += 1;
+        }
+    }
+
+    async fn start_runner_trail(
+        &self,
+        trade: &crate::ledger::Trade,
+        tp2_price: Decimal,
+        report: &mut ReconcileReport,
+    ) -> Result<(), EngineError> {
+        let runner_qty = trade.exit.runner_qty.unwrap_or(Decimal::ZERO);
+        if runner_qty <= Decimal::ZERO {
+            return Ok(());
+        }
+        let mut ex = trade.exit.clone();
+        match trade.side {
+            crate::signal::Side::Long => {
+                ex.high_watermark = Some(ex.high_watermark.map(|h| h.max(tp2_price)).unwrap_or(tp2_price));
+            }
+            crate::signal::Side::Short => {
+                ex.low_watermark = Some(ex.low_watermark.map(|l| l.min(tp2_price)).unwrap_or(tp2_price));
+            }
+        }
+        let watermark = match trade.side {
+            crate::signal::Side::Long => ex.high_watermark,
+            crate::signal::Side::Short => ex.low_watermark,
+        };
+        let desired = watermark
+            .and_then(|w| {
+                let mut probe = trade.clone();
+                probe.exit = ex.clone();
+                trail_stop_price(&probe, w)
+            })
+            .unwrap_or(trade.stop);
+        let _ = self.ledger.patch(
+            &trade.id,
+            &[("exit_state", Some(serde_json::to_string(&ex).unwrap_or_else(|_| "{}".into())))],
+            now_ms(),
+        )?;
+        let latest = self.ledger.get(&trade.id)?.unwrap_or_else(|| trade.clone());
+        self.ensure_tiered_stop(
+            &latest,
+            desired,
+            runner_qty,
+            "reconcile: runner trailing stop started",
+            report,
+        ).await
+    }
+
+    async fn finish_tiered_close(
+        &self,
+        trade: &crate::ledger::Trade,
+        stop_fill: &crate::venue::VenueOrder,
+        reason: &str,
+        report: &mut ReconcileReport,
+    ) -> Result<(), EngineError> {
+        // Cancel any still-live sibling orders (ignore failures: close is what matters).
+        let cancel_ids = match trade.status {
+            TradeStatus::Protected => vec![trade.tp1_client_id(), trade.tp2_client_id(), trade.tp_client_id()],
+            TradeStatus::Tp1Done => vec![trade.tp2_client_id()],
+            _ => Vec::new(),
+        };
+        for cid in cancel_ids {
+            self.venue.remember_symbol(&cid, &trade.symbol);
+            if let Ok(Some(o)) = self.venue.find_order(&cid).await {
+                if !o.status.is_terminal_failure() && !order_filled(&o) {
+                    let _ = self.venue.cancel_order(&cid).await;
+                }
+            }
+        }
+        let total = trade.filled_qty.unwrap_or(trade.qty);
+        let exit_qty = match trade.status {
+            TradeStatus::Protected => total,
+            TradeStatus::Tp1Done => (total - trade.exit.tp1_qty.unwrap_or(Decimal::ZERO)).normalize(),
+            TradeStatus::Tp2Done => trade.exit.runner_qty.unwrap_or(Decimal::ZERO),
+            _ => Decimal::ZERO,
+        };
+        let px = if stop_fill.avg_price > Decimal::ZERO { stop_fill.avg_price } else { trade.stop };
+        let now = now_ms();
+        let pnl = if exit_qty > Decimal::ZERO { pnl_add(trade, exit_qty, px) } else { trade.realized_pnl.unwrap_or(Decimal::ZERO) };
+        let full_reason = format!("{reason} qty={} at {}", exit_qty.normalize(), px.normalize());
+        if self.ledger.transition(
+            &trade.id,
+            &[trade.status],
+            TradeStatus::Closed,
+            Some(&full_reason),
+            now,
+            &[
+                ("closed_at", Some(now.to_string())),
+                ("exit_price", Some(px.normalize().to_string())),
+                ("realized_pnl", Some(pnl.normalize().to_string())),
+            ],
+        )? {
+            report.closed += 1;
+        }
+        Ok(())
+    }
+
     async fn close_open_symbol(
         &self,
         symbol: &str,
         reason: &str,
         report: &mut ReconcileReport,
     ) -> Result<(), EngineError> {
-        let open = self.ledger.by_status(&[TradeStatus::Filled, TradeStatus::Protected])?;
+        let open = self.ledger.by_status(&[TradeStatus::Filled, TradeStatus::Protected, TradeStatus::Tp1Done, TradeStatus::Tp2Done])?;
         let matching: Vec<crate::ledger::Trade> = open.into_iter().filter(|t| t.symbol == symbol).collect();
         if matching.is_empty() {
             return Ok(());
@@ -427,7 +960,7 @@ impl Engine {
     }
 
     async fn retry_close_open(&self, report: &mut ReconcileReport) -> Result<(), EngineError> {
-        let open = self.ledger.by_status(&[TradeStatus::Filled, TradeStatus::Protected])?;
+        let open = self.ledger.by_status(&[TradeStatus::Filled, TradeStatus::Protected, TradeStatus::Tp1Done, TradeStatus::Tp2Done])?;
         let mut symbols: BTreeSet<String> = BTreeSet::new();
         for t in &open {
             symbols.insert(t.symbol.clone());
@@ -514,7 +1047,7 @@ impl Engine {
         }
 
         // Close every open position by symbol.
-        let open = self.ledger.by_status(&[TradeStatus::Filled, TradeStatus::Protected])?;
+        let open = self.ledger.by_status(&[TradeStatus::Filled, TradeStatus::Protected, TradeStatus::Tp1Done, TradeStatus::Tp2Done])?;
         let mut symbols: BTreeSet<String> = BTreeSet::new();
         for t in &open {
             symbols.insert(t.symbol.clone());
@@ -625,6 +1158,12 @@ impl Engine {
     }
 }
 
+fn pnl_add(trade: &crate::ledger::Trade, qty: Decimal, exit_price: Decimal) -> Decimal {
+    let entry = trade.avg_fill_price.unwrap_or(Decimal::ZERO);
+    let dir = trade.side.dir();
+    trade.realized_pnl.unwrap_or(Decimal::ZERO) + (exit_price - entry) * dir * qty
+}
+
 fn order_filled(o: &crate::venue::VenueOrder) -> bool {
     o.status == crate::venue::VenueOrderStatus::Filled
         || (o.filled_qty > Decimal::ZERO && o.status.has_fill())
@@ -688,6 +1227,15 @@ mod tests {
             created_at: now_ms(),
             expires_at: now_ms() + 60_000,
             candle_close_at: None,
+            trail: false,
+            tp1: None,
+            tp2: None,
+            split: vec![40, 30, 30],
+            trail_mode: "atr".into(),
+            trail_atr_mult: Decimal::new(15, 1),
+            trail_atr: None,
+            trail_pct: None,
+            trail_swing_step: None,
         }
     }
 
@@ -949,4 +1497,246 @@ mod tests {
         assert_eq!(v.protections().last().unwrap().qty, dec("0.4"));
     }
 
+
+    fn tiered_sig(id: &str, trail_atr: &str, trail_mult: &str) -> Signal {
+        Signal {
+            id: id.into(),
+            source: "manual".into(),
+            venue: "binance-perp".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Long,
+            entry: Entry::Market,
+            stop: dec("98"),
+            take_profit: None,
+            created_at: now_ms(),
+            expires_at: now_ms() + 60_000,
+            candle_close_at: None,
+            trail: true,
+            tp1: Some(dec("102")),
+            tp2: Some(dec("104")),
+            split: vec![40, 30, 30],
+            trail_mode: "atr".into(),
+            trail_atr_mult: dec(trail_mult),
+            trail_atr: Some(dec(trail_atr)),
+            trail_pct: None,
+            trail_swing_step: None,
+        }
+    }
+
+    fn r_multiple(t: &crate::ledger::Trade) -> Decimal {
+        let entry = t.avg_fill_price.unwrap();
+        let r = (entry - t.exit.initial_stop.unwrap()).abs() * t.filled_qty.unwrap();
+        t.realized_pnl.unwrap_or(Decimal::ZERO) / r
+    }
+
+    async fn fill_and_reconcile(e: &Engine, v: &FakeVenue, cid: &str, qty: Decimal, px: Decimal) -> crate::ledger::Trade {
+        v.set_order_status(cid, VenueOrderStatus::Filled, qty, px);
+        v.remove_positions("BTCUSDT");
+        e.reconcile_once().await.unwrap();
+        e.ledger.list().unwrap().last().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn tiered_split_orders_are_placed_with_reduce_only_stops_before_targets() {
+        let (e, v) = engine();
+        let out = e.submit_signal(tiered_sig("t-split", "2", "1.5")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Protected);
+        let t = e.ledger.get("t-split").unwrap().unwrap();
+        assert_eq!(t.exit.tp1_qty, Some(dec("0.4")));
+        assert_eq!(t.exit.tp2_qty, Some(dec("0.3")));
+        assert_eq!(t.exit.runner_qty, Some(dec("0.3")));
+        // Stop exists before any TP order was sent.
+        let ids: Vec<String> = v.protective_orders().iter().map(|o| o.client_id.clone()).collect();
+        assert_eq!(ids, vec![t.stop_client_id(), t.tp1_client_id(), t.tp2_client_id()]);
+        assert_eq!(v.order(&t.stop_client_id()).unwrap().status, VenueOrderStatus::New);
+        assert_eq!(v.order(&t.tp1_client_id()).unwrap().status, VenueOrderStatus::New);
+        assert_eq!(v.order(&t.tp2_client_id()).unwrap().status, VenueOrderStatus::New);
+        assert!(!t.exit.parts_merged);
+    }
+
+    #[tokio::test]
+    async fn outcome_1_stop_before_tp1_is_minus_one_r() {
+        let (e, v) = engine();
+        e.submit_signal(tiered_sig("o1", "2", "1.5")).await.unwrap();
+        let t = e.ledger.get("o1").unwrap().unwrap();
+        let after = fill_and_reconcile(&e, &v, &t.stop_client_id(), dec("1"), dec("98")).await;
+        assert_eq!(after.status, TradeStatus::Closed);
+        assert_eq!(r_multiple(&after), dec("-1"));
+        assert!(v.cancelled().contains(&t.tp1_client_id()));
+        assert!(v.cancelled().contains(&t.tp2_client_id()));
+    }
+
+    #[tokio::test]
+    async fn outcome_2_tp1_then_breakeven_is_plus_0_4r() {
+        let (e, v) = engine();
+        e.submit_signal(tiered_sig("o2", "2", "1.5")).await.unwrap();
+        let t = e.ledger.get("o2").unwrap().unwrap();
+        let after_tp1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
+        assert_eq!(after_tp1.status, TradeStatus::Tp1Done);
+        assert_eq!(after_tp1.stop, dec("100"));
+        let new_stop_cid = after_tp1.stop_client_id();
+        assert_eq!(new_stop_cid, format!("{}-s1", t.client_id_base));
+        let new_stop = v.order(&new_stop_cid).unwrap();
+        assert_eq!(new_stop.status, VenueOrderStatus::New);
+        assert!(v.cancelled().contains(&t.stop_client_id()), "old stop cancelled after new stop confirmed");
+        // New stop order carries the remaining quantity and break-even trigger.
+        let po = v.protective_orders().into_iter().find(|o| o.client_id == new_stop_cid).unwrap();
+        assert_eq!(po.kind, crate::venue::ProtectiveKind::StopMarket);
+        assert_eq!(po.qty, dec("0.6"));
+        assert_eq!(po.trigger, dec("100"));
+        let after = fill_and_reconcile(&e, &v, &new_stop_cid, dec("0.6"), dec("100")).await;
+        assert_eq!(after.status, TradeStatus::Closed);
+        assert_eq!(r_multiple(&after), dec("0.4"));
+    }
+
+    #[tokio::test]
+    async fn outcome_3_tp1_tp2_runner_at_breakeven_is_plus_1r() {
+        let (e, v) = engine();
+        // distance = 2 * 2 = 4 => initial runner trail stop at TP2 104 - 4 = 100 (break-even)
+        e.submit_signal(tiered_sig("o3", "2", "2")).await.unwrap();
+        let t = e.ledger.get("o3").unwrap().unwrap();
+        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
+        assert_eq!(a1.status, TradeStatus::Tp1Done);
+        let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("104")).await;
+        assert_eq!(a2.status, TradeStatus::Tp2Done);
+        assert_eq!(a2.stop, dec("100"));
+        let stop_cid = a2.stop_client_id();
+        assert!(stop_cid.starts_with(&format!("{}-s", t.client_id_base)));
+        let po = v.protective_orders().into_iter().find(|o| o.client_id == stop_cid).unwrap();
+        assert_eq!(po.qty, dec("0.3"));
+        let after = fill_and_reconcile(&e, &v, &stop_cid, dec("0.3"), dec("100")).await;
+        assert_eq!(after.status, TradeStatus::Closed);
+        assert_eq!(r_multiple(&after), dec("1.0"));
+    }
+
+    #[tokio::test]
+    async fn outcome_4_and_5_runner_at_5r_and_10r() {
+        for (id, px, expected) in [("o4", "110", "2.5"), ("o5", "120", "4.0")] {
+            let (e, v) = engine();
+            e.submit_signal(tiered_sig(id, "2", "2")).await.unwrap();
+            let t = e.ledger.get(id).unwrap().unwrap();
+            let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
+            let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("104")).await;
+            let stop_cid = a2.stop_client_id();
+            let after = fill_and_reconcile(&e, &v, &stop_cid, dec("0.3"), dec(px)).await;
+            assert_eq!(after.status, TradeStatus::Closed, "{id}");
+            assert_eq!(r_multiple(&after), dec(expected), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tiered_restart_between_tp1_and_tp2_recovers_without_duplicates() {
+        let (e, v) = engine();
+        e.submit_signal(tiered_sig("t-restart", "2", "1.5")).await.unwrap();
+        let t = e.ledger.get("t-restart").unwrap().unwrap();
+        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
+        assert_eq!(a1.status, TradeStatus::Tp1Done);
+        let stop_cid = a1.stop_client_id();
+        let calls_before = v.protective_orders().len();
+
+        // New process: same ledger and venue, fresh Engine.
+        let e2 = Engine::new(e.ledger.clone(), v.clone(), e.config.clone());
+        let rep = e2.startup_check().await.unwrap();
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        let after_restart = e2.ledger.get("t-restart").unwrap().unwrap();
+        assert_eq!(after_restart.status, TradeStatus::Tp1Done);
+        assert_eq!(after_restart.stop_client_id(), stop_cid);
+        assert_eq!(after_restart.stop, dec("100"));
+        // No new protection orders after restart: the existing BE stop is sufficient.
+        assert_eq!(v.protective_orders().len(), calls_before, "no duplicate stops/TPs after restart");
+
+        // TP2 fills after restart -> TP2Done and trail starts; then runner stop fills.
+        let a2 = fill_and_reconcile(&e2, &v, &after_restart.tp2_client_id(), dec("0.3"), dec("104")).await;
+        assert_eq!(a2.status, TradeStatus::Tp2Done);
+        let trail_cid = a2.stop_client_id();
+        let after = fill_and_reconcile(&e2, &v, &trail_cid, dec("0.3"), dec("100")).await;
+        assert_eq!(after.status, TradeStatus::Closed);
+        // runner at BE => +1.0R total
+        assert_eq!(r_multiple(&after), dec("1.0"));
+    }
+
+    #[tokio::test]
+    async fn trailing_stop_only_moves_in_profit_direction_and_persists_watermark() {
+        let (e, v) = engine();
+        e.submit_signal(tiered_sig("t-trail", "2", "1.5")).await.unwrap();
+        let t = e.ledger.get("t-trail").unwrap().unwrap();
+        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
+        let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("104")).await;
+        assert_eq!(a2.status, TradeStatus::Tp2Done);
+        assert_eq!(a2.stop, dec("101")); // 104 - 3
+        v.set_rules(|r| r.last_price = dec("108"));
+        e.reconcile_once().await.unwrap();
+        let moved = e.ledger.get("t-trail").unwrap().unwrap();
+        assert_eq!(moved.stop, dec("105")); // 108 - 3
+        assert_eq!(moved.exit.high_watermark, Some(dec("108")));
+        let cid_105 = moved.stop_client_id();
+        // Price retraces: stop must NOT move down.
+        v.set_rules(|r| r.last_price = dec("106"));
+        e.reconcile_once().await.unwrap();
+        let held = e.ledger.get("t-trail").unwrap().unwrap();
+        assert_eq!(held.stop, dec("105"));
+        assert_eq!(held.stop_client_id(), cid_105);
+        // Price advances again: stop follows to 107.
+        v.set_rules(|r| r.last_price = dec("110"));
+        e.reconcile_once().await.unwrap();
+        let up = e.ledger.get("t-trail").unwrap().unwrap();
+        assert_eq!(up.stop, dec("107"));
+        assert_ne!(up.stop_client_id(), cid_105);
+    }
+
+    #[tokio::test]
+    async fn tiered_short_trade_moves_stop_down_and_trails_down() {
+        let (e, v) = engine();
+        let mut s = tiered_sig("t-short", "2", "1.5");
+        s.side = Side::Short;
+        s.stop = dec("102");
+        s.tp1 = Some(dec("98"));
+        s.tp2 = Some(dec("96"));
+        e.submit_signal(s).await.unwrap();
+        let t = e.ledger.get("t-short").unwrap().unwrap();
+        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("98")).await;
+        assert_eq!(a1.status, TradeStatus::Tp1Done);
+        assert_eq!(a1.stop, dec("100"));
+        let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("96")).await;
+        assert_eq!(a2.status, TradeStatus::Tp2Done);
+        assert_eq!(a2.stop, dec("99")); // 96 + 3
+        v.set_rules(|r| r.last_price = dec("92"));
+        e.reconcile_once().await.unwrap();
+        let moved = e.ledger.get("t-short").unwrap().unwrap();
+        assert_eq!(moved.stop, dec("95")); // 92 + 3
+        assert_eq!(moved.exit.low_watermark, Some(dec("92")));
+    }
+
+    #[test]
+    fn exit_parts_round_to_step_and_merge_below_minimum() {
+        use crate::executor::{compute_exit_parts, trail_stop_price};
+        let (a, b, c, merged) = compute_exit_parts(dec("1"), &[40, 30, 30], dec("0.001"), dec("0.001"));
+        assert_eq!((a, b, c, merged), (dec("0.4"), dec("0.3"), dec("0.3"), false));
+        // TP2 0.001 is below min 0.002 => merged into runner.
+        let (a, b, c, merged) = compute_exit_parts(dec("0.005"), &[40, 30, 30], dec("0.001"), dec("0.002"));
+        assert_eq!(a, dec("0.002"));
+        assert_eq!(b, dec("0"));
+        assert_eq!(c, dec("0.003"));
+        assert!(merged);
+        // Flooring dust goes to the runner, never over-reduces the position.
+        let (a, b, c, _) = compute_exit_parts(dec("0.01"), &[33, 33, 34], dec("0.001"), dec("0.001"));
+        assert_eq!(a + b + c, dec("0.01"));
+        // pct trail mode computes from the watermark.
+        let mut tr = crate::ledger::Trade {
+            id: "x".into(), source: "manual".into(), venue: "binance-perp".into(),
+            symbol: "BTCUSDT".into(), side: Side::Long, entry_type: "market".into(),
+            entry_price: None, stop: dec("98"), take_profit: None, qty: dec("1"),
+            status: TradeStatus::Protected, mode: Mode::Auto, reason: None,
+            client_id_base: "b".into(), filled_qty: Some(dec("1")), avg_fill_price: Some(dec("100")),
+            exit_price: None, realized_pnl: None, created_at: 1, updated_at: 1, candle_close_at: None,
+            signal_at: 1, order_sent_at: None, fill_at: None, closed_at: None, expires_at: 2,
+            exit: crate::ledger::ExitState::default(),
+        };
+        tr.exit.trail_mode = "pct".into();
+        tr.exit.trail_pct = Some(dec("2"));
+        assert_eq!(trail_stop_price(&tr, dec("110")), Some(dec("107.8")));
+        tr.exit.trail_mode = "swing".into();
+        tr.exit.trail_swing_step = Some(dec("1.5"));
+        assert_eq!(trail_stop_price(&tr, dec("110")), Some(dec("108.5")));
+    }
 }

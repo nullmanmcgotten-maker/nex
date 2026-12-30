@@ -136,6 +136,18 @@ impl Entry {
     }
 }
 
+fn default_split() -> Vec<u32> {
+    vec![40, 30, 30]
+}
+fn default_trail_mode() -> String {
+    "atr".into()
+}
+fn default_atr_mult() -> Decimal {
+    Decimal::new(15, 1) // 1.5
+}
+
+/// Optional trailing-exit configuration for the runner (Phase 4).
+/// All prices are strings on the wire for exact decimal parsing.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Signal {
     pub id: String,
@@ -153,6 +165,30 @@ pub struct Signal {
     /// Optional timestamp (ms) of the candle close that produced the signal, for latency logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candle_close_at: Option<i64>,
+    /// Tiered exits: TP1, TP2 and a trailing runner. When false, `take_profit` is used.
+    #[serde(default)]
+    pub trail: bool,
+    #[serde(default, with = "dec_opt_str")]
+    pub tp1: Option<Decimal>,
+    #[serde(default, with = "dec_opt_str")]
+    pub tp2: Option<Decimal>,
+    /// Percentages for [TP1, TP2, runner]. Must total 100 when trail is enabled.
+    #[serde(default = "default_split")]
+    pub split: Vec<u32>,
+    /// "atr" | "pct" | "swing"
+    #[serde(default = "default_trail_mode")]
+    pub trail_mode: String,
+    #[serde(default = "default_atr_mult", with = "dec_str")]
+    pub trail_atr_mult: Decimal,
+    /// Absolute ATR value used by the engine-managed trail.
+    #[serde(default, with = "dec_opt_str")]
+    pub trail_atr: Option<Decimal>,
+    /// Percentage distance for `trail_mode = "pct"`.
+    #[serde(default, with = "dec_opt_str")]
+    pub trail_pct: Option<Decimal>,
+    /// Absolute price distance for `trail_mode = "swing"`.
+    #[serde(default, with = "dec_opt_str")]
+    pub trail_swing_step: Option<Decimal>,
 }
 
 impl Signal {
@@ -180,6 +216,58 @@ impl Signal {
         if let Some(tp) = self.take_profit {
             if tp <= Decimal::ZERO {
                 return Err("take_profit must be greater than zero".into());
+            }
+        }
+        if self.trail {
+            let d = self.side.dir();
+            let entry_ref = match &self.entry {
+                Entry::Market => None,
+                Entry::Limit { price } => Some(*price),
+            };
+            for (name, value) in [("tp1", self.tp1), ("tp2", self.tp2)] {
+                let p = value.ok_or_else(|| format!("{name} is required when trail is enabled"))?;
+                if p <= Decimal::ZERO {
+                    return Err(format!("{name} must be greater than zero"));
+                }
+                if let Some(e) = entry_ref {
+                    if (p - e) * d <= Decimal::ZERO {
+                        return Err(format!("{name} is on the wrong side of entry"));
+                    }
+                }
+            }
+            let tp1 = self.tp1.unwrap();
+            let tp2 = self.tp2.unwrap();
+            if (tp2 - tp1) * d <= Decimal::ZERO {
+                return Err("tp1 and tp2 are in the wrong order".into());
+            }
+            if self.split.len() != 3 {
+                return Err("split must contain three percentages for TP1, TP2 and runner".into());
+            }
+            if self.split.iter().any(|x| *x == 0) || self.split.iter().sum::<u32>() != 100 {
+                return Err("split percentages must be positive and total 100".into());
+            }
+            match self.trail_mode.as_str() {
+                "atr" => {
+                    if self.trail_atr_mult <= Decimal::ZERO {
+                        return Err("trail_atr_mult must be greater than zero".into());
+                    }
+                    if self.trail_atr.unwrap_or(Decimal::ZERO) <= Decimal::ZERO {
+                        return Err("trail_atr is required for atr trail mode".into());
+                    }
+                }
+                "pct" => {
+                    if !(self.trail_pct.unwrap_or(Decimal::ZERO) > Decimal::ZERO
+                        && self.trail_pct.unwrap() < Decimal::from(100))
+                    {
+                        return Err("trail_pct must be between 0 and 100".into());
+                    }
+                }
+                "swing" => {
+                    if self.trail_swing_step.unwrap_or(Decimal::ZERO) <= Decimal::ZERO {
+                        return Err("trail_swing_step must be greater than zero".into());
+                    }
+                }
+                other => return Err(format!("unknown trail_mode '{other}'")),
             }
         }
         if self.expires_at <= 0 || self.created_at <= 0 {

@@ -33,6 +33,9 @@ pub struct FakeInner {
     pub closed: Vec<String>,
     pub entry_mode: EntryMode,
     pub protection_error: Option<String>,
+    pub stop_error: Option<String>,
+    pub take_profit_error: Option<String>,
+    pub protective_orders: Vec<ProtectiveOrder>,
     pub close_error: Option<String>,
     pub protection_calls: usize,
     pub close_calls: usize,
@@ -80,6 +83,9 @@ impl FakeVenue {
                 closed: Vec::new(),
                 entry_mode: EntryMode::Fill,
                 protection_error: None,
+                stop_error: None,
+                take_profit_error: None,
+                protective_orders: Vec::new(),
                 close_error: None,
                 protection_calls: 0,
                 close_calls: 0,
@@ -100,6 +106,15 @@ impl FakeVenue {
     }
     pub fn set_close_error(&self, err: Option<String>) {
         self.inner.lock().unwrap().close_error = err;
+    }
+    pub fn set_stop_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().stop_error = err;
+    }
+    pub fn set_take_profit_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().take_profit_error = err;
+    }
+    pub fn protective_orders(&self) -> Vec<ProtectiveOrder> {
+        self.inner.lock().unwrap().protective_orders.clone()
     }
     pub fn set_entry_delay_ms(&self, ms: u64) {
         self.inner.lock().unwrap().entry_delay_ms = ms;
@@ -339,6 +354,44 @@ impl Venue for FakeVenue {
                 },
             );
         }
+        Ok(())
+    }
+
+    async fn place_stop(&self, order: &ProtectiveOrder) -> Result<(), VenueError> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = &g.stop_error {
+            return Err(VenueError::ProtectionFailed(e.clone()));
+        }
+        g.protective_orders.push(order.clone());
+        g.protection_symbols.insert(order.client_id.clone(), order.symbol.clone());
+        g.orders.insert(
+            order.client_id.clone(),
+            VenueOrder {
+                client_id: order.client_id.clone(),
+                status: VenueOrderStatus::New,
+                filled_qty: Decimal::ZERO,
+                avg_price: Decimal::ZERO,
+            },
+        );
+        Ok(())
+    }
+
+    async fn place_take_profit(&self, order: &ProtectiveOrder) -> Result<(), VenueError> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = &g.take_profit_error {
+            return Err(VenueError::ProtectionFailed(e.clone()));
+        }
+        g.protective_orders.push(order.clone());
+        g.protection_symbols.insert(order.client_id.clone(), order.symbol.clone());
+        g.orders.insert(
+            order.client_id.clone(),
+            VenueOrder {
+                client_id: order.client_id.clone(),
+                status: VenueOrderStatus::New,
+                filled_qty: Decimal::ZERO,
+                avg_price: Decimal::ZERO,
+            },
+        );
         Ok(())
     }
 

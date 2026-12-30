@@ -5,9 +5,11 @@
 use crate::config::EngineConfig;
 use crate::ledger::{Ledger, Trade, TradeStatus};
 use crate::modes::{classify_source, demote_on_breach, resolve_mode, Mode};
-use crate::risk::{self, AccountState, ApprovedOrder, RejectReason, RiskConfig, SymbolState};
+use crate::risk::{self, floor_to_step, AccountState, ApprovedOrder, RejectReason, RiskConfig, SymbolState};
 use crate::signal::{dec_opt_str, Entry, Signal, Side};
-use crate::venue::{AccountSnapshot, Order, Position, Rules, Venue};
+use crate::venue::{
+    AccountSnapshot, Order, Position, ProtectiveKind, ProtectiveOrder, Rules, Venue,
+};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -29,6 +31,93 @@ pub fn client_id_base(signal_id: &str) -> String {
     let digest = Sha256::digest(signal_id.as_bytes());
     let hex = hex::encode(digest);
     format!("nx{}", &hex[..24])
+}
+
+/// Split a filled quantity into TP1 / TP2 / runner quantities using the
+/// percentages and venue step size. Any part below the venue minimum is merged
+/// into the next part (rounding dust goes to the runner). Returns `parts_merged`.
+pub fn compute_exit_parts(
+    total: Decimal,
+    split: &[u32],
+    step_size: Decimal,
+    min_qty: Decimal,
+) -> (Decimal, Decimal, Decimal, bool) {
+    let step = if step_size > Decimal::ZERO { step_size } else { Decimal::new(1, 3) };
+    let pcts: [u32; 3] = [
+        *split.first().unwrap_or(&40),
+        *split.get(1).unwrap_or(&30),
+        *split.get(2).unwrap_or(&30),
+    ];
+    let mut p1 = floor_to_step(total * Decimal::from(pcts[0]) / Decimal::from(100), step);
+    let mut p2 = floor_to_step(total * Decimal::from(pcts[1]) / Decimal::from(100), step);
+    let mut p3 = floor_to_step(total * Decimal::from(pcts[2]) / Decimal::from(100), step);
+    let mut merged = false;
+    // Flooring can lose dust; assign it to the runner, capped by total.
+    let used = p1 + p2 + p3;
+    if total > used {
+        p3 += total - used;
+    }
+    let min = if min_qty > Decimal::ZERO { min_qty } else { step };
+    if p1 < min && p1 > Decimal::ZERO {
+        p2 += p1;
+        p1 = Decimal::ZERO;
+        merged = true;
+    }
+    if p2 < min && p2 > Decimal::ZERO {
+        p3 += p2;
+        p2 = Decimal::ZERO;
+        merged = true;
+    }
+    // If the runner is below minimum, absorb it into TP2 (or TP1 if TP2 is empty).
+    if p3 < min && p3 > Decimal::ZERO {
+        if p2 > Decimal::ZERO {
+            p2 += p3;
+        } else if p1 > Decimal::ZERO {
+            p1 += p3;
+        }
+        p3 = Decimal::ZERO;
+        merged = true;
+    }
+    let sum = p1 + p2 + p3;
+    if sum > total {
+        // Never ask the exchange to reduce more than the filled quantity.
+        let mut excess = sum - total;
+        for part in [&mut p1, &mut p2, &mut p3] {
+            if excess <= Decimal::ZERO {
+                break;
+            }
+            let take = (*part).min(excess);
+            *part -= take;
+            excess -= take;
+        }
+    }
+    (p1.normalize(), p2.normalize(), p3.normalize(), merged)
+}
+
+/// Break-even stop after TP1. Before fees/buffer this is the entry price; the
+/// function is kept separate so a fee buffer can be added without changing callers.
+pub fn break_even_price(entry: Decimal) -> Decimal {
+    entry
+}
+
+/// Engine-managed trailing stop for the runner.
+/// `watermark` is the best price seen since TP2 (highest for long, lowest for short).
+pub fn trail_stop_price(trade: &Trade, watermark: Decimal) -> Option<Decimal> {
+    let dir = trade.side.dir();
+    let ex = &trade.exit;
+    let distance = match ex.trail_mode.as_str() {
+        "atr" => ex.trail_atr.unwrap_or(Decimal::ZERO) * ex.trail_atr_mult,
+        "pct" => watermark * ex.trail_pct.unwrap_or(Decimal::ZERO) / Decimal::from(100),
+        "swing" => ex.trail_swing_step.unwrap_or(Decimal::ZERO),
+        _ => Decimal::ZERO,
+    };
+    if distance <= Decimal::ZERO {
+        return None;
+    }
+    let raw = watermark - dir * distance;
+    // The trail never moves behind break-even.
+    let be = break_even_price(trade.avg_fill_price.unwrap_or(trade.stop));
+    Some(if dir > Decimal::ZERO { raw.max(be) } else { raw.min(be) }.normalize())
 }
 
 #[derive(Debug)]
@@ -540,6 +629,9 @@ impl Engine {
             self.ledger.transition(id, &[TradeStatus::Filled], TradeStatus::Failed, Some(reason), now, &[])?;
             return Ok(self.ledger.get(id)?.unwrap());
         }
+        if trade.is_tiered() {
+            return self.protect_tiered(id, &trade, filled_qty).await;
+        }
         let pos = Position {
             client_id_base: trade.client_id_base.clone(),
             symbol: trade.symbol.clone(),
@@ -592,11 +684,209 @@ impl Engine {
         }
     }
 
+    async fn protect_tiered(&self, id: &str, trade: &Trade, filled_qty: Decimal) -> Result<Trade, EngineError> {
+        // Round each exit part to the symbol step and persist before any order is sent.
+        let (step, min_qty) = match self.venue.rules(&trade.symbol).await {
+            Ok(r) => (r.step_size, r.min_qty),
+            Err(_) => (Decimal::new(1, 3), Decimal::new(1, 3)),
+        };
+        let (p1, p2, p3, merged) = compute_exit_parts(filled_qty, &trade.exit.split, step, min_qty);
+        let mut exit = trade.exit.clone();
+        exit.tp1_qty = Some(p1);
+        exit.tp2_qty = Some(p2);
+        exit.runner_qty = Some(p3);
+        exit.parts_merged = merged;
+        exit.initial_stop = Some(trade.stop);
+        exit.stop_seq = 0;
+        exit.stop_client_id = Some(format!("{}-s", trade.client_id_base));
+        exit.stop_qty = Some(filled_qty.normalize());
+        let exit_json = serde_json::to_string(&exit).unwrap_or_else(|_| "{}".into());
+        let now = now_ms();
+        self.ledger.patch(id, &[("exit_state", Some(exit_json))], now)?;
+
+        let stop_cid = trade.stop_client_id();
+        self.venue.remember_symbol(&stop_cid, &trade.symbol);
+        let stop_order = ProtectiveOrder {
+            client_id: stop_cid.clone(),
+            symbol: trade.symbol.clone(),
+            side: trade.side,
+            kind: ProtectiveKind::StopMarket,
+            qty: filled_qty,
+            trigger: trade.stop,
+        };
+        // 1) The stop for the full filled quantity is always placed first.
+        if let Err(pe) = self.venue.place_stop(&stop_order).await {
+            let now = now_ms();
+            match self.venue.close(&trade.symbol).await {
+                Ok(()) => {
+                    let reason = format!(
+                        "stop failed ({pe}); position closed immediately for qty {}",
+                        filled_qty.normalize()
+                    );
+                    self.ledger.transition(
+                        id,
+                        &[TradeStatus::Filled],
+                        TradeStatus::Closed,
+                        Some(&reason),
+                        now,
+                        &[("closed_at", Some(now.to_string()))],
+                    )?;
+                    Ok(self.ledger.get(id)?.unwrap())
+                }
+                Err(ce) => {
+                    let reason = format!(
+                        "PROTECTION FAILED ({pe}); EMERGENCY CLOSE FAILED ({ce}) — reconciler will retry"
+                    );
+                    self.ledger.patch(id, &[("reason", Some(reason))], now)?;
+                    Ok(self.ledger.get(id)?.unwrap())
+                }
+            }
+        } else {
+            // 2) TP1 and TP2 as reduce-only orders; the runner has no fixed target.
+            let mut tp_errors: Vec<String> = Vec::new();
+            if p1 > Decimal::ZERO {
+                let o = ProtectiveOrder {
+                    client_id: trade.tp1_client_id(),
+                    symbol: trade.symbol.clone(),
+                    side: trade.side,
+                    kind: ProtectiveKind::TakeProfitMarket,
+                    qty: p1,
+                    trigger: exit.tp1.unwrap_or(Decimal::ZERO),
+                };
+                self.venue.remember_symbol(&o.client_id, &trade.symbol);
+                if let Err(e) = self.venue.place_take_profit(&o).await {
+                    tp_errors.push(format!("TP1: {e}"));
+                }
+            }
+            if p2 > Decimal::ZERO {
+                let o = ProtectiveOrder {
+                    client_id: trade.tp2_client_id(),
+                    symbol: trade.symbol.clone(),
+                    side: trade.side,
+                    kind: ProtectiveKind::TakeProfitMarket,
+                    qty: p2,
+                    trigger: exit.tp2.unwrap_or(Decimal::ZERO),
+                };
+                self.venue.remember_symbol(&o.client_id, &trade.symbol);
+                if let Err(e) = self.venue.place_take_profit(&o).await {
+                    tp_errors.push(format!("TP2: {e}"));
+                }
+            }
+            let now = now_ms();
+            let mut reason = format!(
+                "stop placed for qty {}; TP1 {} / TP2 {} / runner {} (split {})",
+                filled_qty.normalize(),
+                p1.normalize(),
+                p2.normalize(),
+                p3.normalize(),
+                exit.split.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("/")
+            );
+            if merged {
+                reason.push_str("; a part below minimum was merged");
+            }
+            if !tp_errors.is_empty() {
+                reason.push_str(&format!("; take-profit placement failed ({}), will retry", tp_errors.join("; ")));
+            }
+            self.ledger.transition(
+                id,
+                &[TradeStatus::Filled],
+                TradeStatus::Protected,
+                Some(&reason),
+                now,
+                &[("exit_state", Some(serde_json::to_string(&exit).unwrap_or_else(|_| "{}".into())))],
+            )?;
+            Ok(self.ledger.get(id)?.unwrap())
+        }
+    }
+
+    /// Move the active stop to `new_stop` for `qty` without leaving a gap:
+    /// place the new stop, confirm it exists at the venue, then cancel the old one.
+    /// The stop only moves in the profit direction. Idempotent if the stop already matches.
+    pub(crate) async fn move_stop(
+        &self,
+        trade: &Trade,
+        new_stop: Decimal,
+        qty: Decimal,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        if qty <= Decimal::ZERO || new_stop <= Decimal::ZERO {
+            return Ok(());
+        }
+        let dir = trade.side.dir();
+        // Stop may only move in the profit direction (never widen risk).
+        if (new_stop - trade.stop) * dir < Decimal::ZERO {
+            return Ok(());
+        }
+        if new_stop == trade.stop
+            && trade.exit.stop_client_id.is_some()
+            && trade.exit.stop_qty == Some(qty.normalize())
+        {
+            // Already at target price and quantity; caller verifies the order is alive.
+            return Ok(());
+        }
+        let old_cid = trade.stop_client_id();
+        let mut exit = trade.exit.clone();
+        let next_seq = exit.stop_seq + 1;
+        let new_cid = format!("{}-s{}", trade.client_id_base, next_seq);
+        let order = ProtectiveOrder {
+            client_id: new_cid.clone(),
+            symbol: trade.symbol.clone(),
+            side: trade.side,
+            kind: ProtectiveKind::StopMarket,
+            qty: qty.normalize(),
+            trigger: new_stop,
+        };
+        self.venue.remember_symbol(&new_cid, &trade.symbol);
+        if let Err(e) = self.venue.place_stop(&order).await {
+            return Err(EngineError::Internal(format!("place new stop {new_cid} failed: {e}")));
+        }
+        // Confirm the new stop is visible before cancelling the old one.
+        match self.venue.find_order(&new_cid).await {
+            Ok(Some(o)) if !o.status.is_terminal_failure() => {}
+            Ok(_) => {
+                let _ = self.venue.cancel_order(&new_cid).await;
+                return Err(EngineError::Internal(format!("new stop {new_cid} not confirmed at venue")));
+            }
+            Err(e) => {
+                let _ = self.venue.cancel_order(&new_cid).await;
+                return Err(EngineError::Internal(format!("confirm new stop {new_cid} failed: {e}")));
+            }
+        }
+        // Persist the new stop before cancelling the old one so a crash cannot leave the
+        // ledger pointing at a stop that is gone.
+        exit.stop_seq = next_seq;
+        exit.stop_client_id = Some(new_cid);
+        exit.stop_qty = Some(qty.normalize());
+        exit.orphan_stops.push(old_cid.clone());
+        let now = now_ms();
+        self.ledger.patch(
+            &trade.id,
+            &[
+                ("stop", Some(new_stop.normalize().to_string())),
+                ("exit_state", Some(serde_json::to_string(&exit).unwrap_or_else(|_| "{}".into()))),
+                ("reason", Some(reason.to_string())),
+            ],
+            now,
+        )?;
+        // Old stop can now be cancelled. If cancellation fails, retry on later passes.
+        if self.venue.cancel_order(&old_cid).await.is_ok() {
+            if let Some(pos) = exit.orphan_stops.iter().position(|c| c == &old_cid) {
+                exit.orphan_stops.remove(pos);
+                let _ = self.ledger.patch(
+                    &trade.id,
+                    &[("exit_state", Some(serde_json::to_string(&exit).unwrap_or_else(|_| "{}".into())))],
+                    now,
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn status(&self) -> Result<StatusResponse, EngineError> {
         let trades = self.ledger.list()?;
         let open_positions = trades
             .iter()
-            .filter(|t| matches!(t.status, TradeStatus::Filled | TradeStatus::Protected))
+            .filter(|t| t.is_open())
             .cloned()
             .collect();
         let awaiting_approval = trades
@@ -651,6 +941,15 @@ impl Trade {
             created_at: self.created_at,
             expires_at: self.expires_at,
             candle_close_at: self.candle_close_at,
+            trail: self.exit.trail,
+            tp1: self.exit.tp1,
+            tp2: self.exit.tp2,
+            split: self.exit.split.clone(),
+            trail_mode: self.exit.trail_mode.clone(),
+            trail_atr_mult: self.exit.trail_atr_mult,
+            trail_atr: self.exit.trail_atr,
+            trail_pct: self.exit.trail_pct,
+            trail_swing_step: self.exit.trail_swing_step,
         })
     }
 }
@@ -699,6 +998,15 @@ mod tests {
             created_at: now_ms() - 1000,
             expires_at: now_ms() + 60_000,
             candle_close_at: Some(now_ms() - 1200),
+            trail: false,
+            tp1: None,
+            tp2: None,
+            split: vec![40, 30, 30],
+            trail_mode: "atr".into(),
+            trail_atr_mult: Decimal::new(15, 1),
+            trail_atr: None,
+            trail_pct: None,
+            trail_swing_step: None,
         }
     }
 
