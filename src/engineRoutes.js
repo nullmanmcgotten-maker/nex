@@ -210,6 +210,17 @@ function createEngineRoutes({ client } = {}) {
         }
       }
 
+      // Agent 2 shadow/risk check: same venue/account/risk gate as /signals but
+      // never writes the ledger or sends an order (maps to engine POST /preview).
+      if (p === '/api/engine/agent-preview') {
+        if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+        const body = await readBody(req);
+        const signal = body && Object.prototype.hasOwnProperty.call(body, 'signal') ? body.signal : body;
+        if (!signal || typeof signal !== 'object' || Array.isArray(signal)) return send(res, 400, { error: 'signal object is required' });
+        const out = await client.previewSignal(signal);
+        return send(res, 200, out || { ok: true });
+      }
+
       if (p === '/api/engine/signal') {
         if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
         const body = await readBody(req);

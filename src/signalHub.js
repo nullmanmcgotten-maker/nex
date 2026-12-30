@@ -122,6 +122,13 @@ function normalizeRecord(input, opts = {}) {
   if (input.sourceLabel) record.sourceLabel = clampStr(input.sourceLabel, 80);
   if (input.missed === true) record.missed = true;
   if (Number.isFinite(Number(input.candleTime)) && Number(input.candleTime) > 0) record.candleTime = Number(input.candleTime);
+  if (input.setup) record.setup = clampStr(input.setup, 60);
+  if (input.entry != null && Number.isFinite(Number(input.entry)) && Number(input.entry) > 0) record.entry = String(input.entry);
+  if (input.stop != null && Number.isFinite(Number(input.stop)) && Number(input.stop) > 0) record.stop = String(input.stop);
+  if (Array.isArray(input.targets)) {
+    const targets = input.targets.map(t => Number(t)).filter(t => Number.isFinite(t) && t > 0).slice(0, 8);
+    if (targets.length) record.targets = targets.map(String);
+  }
   return { record };
 }
 

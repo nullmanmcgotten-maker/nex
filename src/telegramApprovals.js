@@ -7,6 +7,7 @@
  *   plan:confirm:<id>   -> plans.approve(id, { source: 'telegram', confirmPriceMove: true })
  *   plan:reject:<id>    -> plans.reject(id, { source: 'telegram' })
  *   plan:edit:<id>      -> tells the operator to edit in the dashboard
+ *   plan:trail:<id>     -> toggles trailing exits on the pending plan and refreshes the card
  *
  * Security:
  *   - callbacks are accepted ONLY from the owner's numeric user id
@@ -21,7 +22,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const CALLBACK_RE = /^plan:(approve|reject|edit|confirm):([A-Za-z0-9_-]{1,80})$/;
+const CALLBACK_RE = /^plan:(approve|reject|edit|confirm|trail):([A-Za-z0-9_-]{1,80})$/;
 
 function normalizeOwnerIds(raw) {
   const list = Array.isArray(raw) ? raw : String(raw == null ? '' : raw).split(/[,\s]+/);
@@ -154,6 +155,29 @@ function createTelegramApprovals(opts = {}) {
       if (action === 'edit') {
         await answer(cb.id, 'Edit this plan in the NEXUS dashboard');
         return { handled: true, action: 'edit' };
+      }
+      if (action === 'trail') {
+        if (typeof plans.get !== 'function' || typeof plans.patchPlan !== 'function') {
+          await answer(cb.id, 'Trail toggle is unavailable', true);
+          return { handled: true, action: 'trail', result: { ok: false, code: 'unsupported' } };
+        }
+        const current = plans.get(id);
+        if (!current) {
+          await answer(cb.id, 'Plan not found', true);
+          return { handled: true, action: 'trail', result: { ok: false, code: 'not_found' } };
+        }
+        if (current.status !== 'pending') {
+          await answer(cb.id, `Already ${current.status} — no change`, true);
+          return { handled: true, action: 'trail', result: { ok: false, code: 'not_pending', status: current.status } };
+        }
+        const out = await plans.patchPlan(id, { trailEnabled: !current.trailEnabled }, {});
+        if (out && out.ok) {
+          const on = !!(out.plan && out.plan.trailEnabled);
+          await answer(cb.id, `Trail ${on ? 'ON' : 'OFF'} — card updated`);
+        } else {
+          await answer(cb.id, reasonText(out), true);
+        }
+        return { handled: true, action: 'trail', result: out };
       }
       if (action === 'reject') {
         const out = await plans.reject(id, { source: 'telegram' });

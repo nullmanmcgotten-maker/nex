@@ -14,6 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const TA = require('./indicators');
 const { detectPatterns } = require('./patternDetect');
+const planner = require('./entryPlanner');
 const { createBinancePublic } = require('./binancePublic');
 
 const TF_MS = {
@@ -56,6 +57,26 @@ function mergeCandles(oldCandles, fresh) {
   for (const c of oldCandles || []) byT.set(Number(c.t || c.openTime), c);
   for (const c of fresh || []) byT.set(Number(c.t || c.openTime), c);
   return [...byT.values()].sort((a, b) => (a.t || a.openTime) - (b.t || b.openTime)).slice(-HISTORY_LIMIT);
+}
+
+/**
+ * Feed the agent/preview pipeline: derive an entry, ATR/swing stop and targets
+ * from the scanner's own closed candles using entryPlanner, so scanner and
+ * pattern signals carry the same levels as Telegram plans. Missing levels
+ * leave the fields out; the agents then record an explicit rejection instead
+ * of silently dropping the signal.
+ */
+function agentLevels(symbol, side, timeframe, price, reasons, slice) {
+  try {
+    const out = planner.propose({ symbol, side, timeframe, price, reasons }, slice, { equity: 1000, riskPct: 0.25, leverage: 2 });
+    if (!out || !out.ok || !out.plan) return {};
+    const targets = (out.plan.targets || [])
+      .map(t => Number(t && t.price))
+      .filter(x => Number.isFinite(x) && x > 0)
+      .map(x => String(x));
+    if (!(Number(out.plan.stop) > 0) || !targets.length) return {};
+    return { entry: String(out.plan.entryPrice), stop: String(out.plan.stop), targets };
+  } catch (_) { return {}; }
 }
 
 /** Detect fresh indicator events on the last two closed candles. */
@@ -333,6 +354,7 @@ function createScanner(opts = {}) {
         const indicators = detectIndicatorSignals(slice);
         for (const s of indicators) {
           if (hub) {
+            const reasons = [`${s.label}: ${s.detail}`, `Candle close ${candle.c}`];
             await hub.publish({
               id: `scanner:${coin.symbol}:${tf}:${s.kind}:${candleT}`,
               type: 'signal',
@@ -341,10 +363,11 @@ function createScanner(opts = {}) {
               symbol: coin.symbol,
               side: s.side,
               timeframe: tf,
-              reasons: [`${s.label}: ${s.detail}`, `Candle close ${candle.c}`],
+              reasons,
               price,
               createdAt: now(),
               expiresAt,
+              ...agentLevels(coin.symbol, s.side, tf, Number(candle.c), reasons, slice),
               ...common,
             });
           }
@@ -355,6 +378,7 @@ function createScanner(opts = {}) {
           const side = p.type === 'bullish' ? 'long' : p.type === 'bearish' ? 'short' : null;
           if (!side) continue;
           if (hub) {
+            const reasons = [`${p.pattern} (${p.confidence})`, p.desc];
             await hub.publish({
               id: `pattern:${coin.symbol}:${tf}:${p.pattern.replace(/\s+/g, '_')}:${candleT}`,
               type: 'signal',
@@ -363,10 +387,11 @@ function createScanner(opts = {}) {
               symbol: coin.symbol,
               side,
               timeframe: tf,
-              reasons: [`${p.pattern} (${p.confidence})`, p.desc],
+              reasons,
               price,
               createdAt: now(),
               expiresAt,
+              ...agentLevels(coin.symbol, side, tf, Number(candle.c), reasons, slice),
               ...common,
             });
           }

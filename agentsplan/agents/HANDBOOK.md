@@ -63,19 +63,23 @@ Bots can only read a group they have been added to, so keep your existing user-a
 | Bot | Sends | Accepts |
 |---|---|---|
 | Signals | graded alerts from 1 and 1B | mute, status |
-| Approvals | plan cards | Approve, Edit, Reject, Trail |
+| Approvals | plan cards (built-in server approvals by default; optional Trade bot has the same actions) | Approve, Edit, Reject, Trail |
+| Reminders | event reminders (optional separate token) | none |
 | Arbitrage | opportunities and 7C opinions | mute |
 | Reports | daily rejects, weekly review | on demand |
 
 Each bot has its own token and only one process polling it. Accept commands from your user ID only.
 
-## 6. What is in the scaffold
+## 6. What is built
 
-`lib/bus.js` (event log and permissions), `lib/contracts.js` (tradeable check), `lib/confidence.js`, one file per agent, `test/agents.test.js`, `.env.example`.
+- `lib/bus.js` (event log and permissions), `lib/contracts.js` (tradeable check), `lib/confidence.js`, one file per agent.
+- `lib/runtime.js` wires Agents 1/1B → 2 (engine preview only, never orders) → bus, outcomes → Agent 3 supervisor, Agent 4 → Agent 6 (shadow) and optional AI judges 7/7B/7C.
+- `lib/outcomes.js` resolves logged signals against closed candles into `agents/data/outcomes.jsonl`; grades feed scoring and the supervisor.
+- Bots: `signals.js` (A/B alerts + **Plan this trade**, C digest, MISSED log), `trade.js` (optional cards with engine sizing, Edit, Trail, Approve, Reject), `ops.js` (/status, /kill, /review, /weekly), `reminders.js` (separate token, persistent dedupe).
+- Scanner/pattern hub records now include `entry/stop/targets` derived with `entryPlanner.js`; Telegram calls include the same levels.
+- Built-in server approvals remain the default card sender; the Trade bot does not start cards unless `TRADE_BOT_APPROVALS=1` and built-in approvals are disabled.
 
-Run `npm test` inside `agents/`.
-
-It is a starting skeleton. **Not yet built:** connections to the scanner, listener and engine, the Telegram bots, the AI model clients, outcome collection, the weekly scheduler and two-leg arbitrage.
+Still not live-validated: real Telegram polling, real engine preview/orders, live AI keys and two-leg arbitrage. These need operator testnet drills. Tested with fake clients in `npm test`.
 
 Signal fields: `symbol, side, entry, stop, targets[], expiresAt, timeframe, setup, candleTime`.
 Outcome fields: `id, source, setup, r, exit`.

@@ -16,7 +16,7 @@ to a scheduler); only `auto_small` and `auto` send entries automatically.
 ## Files
 
 - `parser.py` — message -> structured fields (handles `65,000`, `TP: 110`, labels, ranges).
-- `gate.py` — hard gate `tradeable()` (explicit side, entry, stop, targets, correct sides, reward >= 1.5x risk) plus `passes_market()` (symbol exists, volume, price near entry).
+- `gate.py` — hard gate `tradeable()` (explicit side, entry, stop, targets, correct sides, reward >= 1.5x risk judged on TP2 when stated, otherwise the only target; the nearest target is still sent to the engine as `take_profit`) plus `passes_market()` (symbol exists, volume, price near entry).
 - `listener.py` — Telethon wiring, edits/deletions, cross-group copy dedupe, concurrent group catch-up.
 - `shadow.py` — shadow outcome book, per-group scorecard from own tracked results, consensus score (never an entry gate).
 - `poster.py` — builds the engine Signal JSON with string prices and posts it over loopback with the shared secret; also has `HubClient`/`build_hub_record` to report gated calls to the signal hub (`/api/hub/publish`) for alerts.

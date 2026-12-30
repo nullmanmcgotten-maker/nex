@@ -71,11 +71,16 @@ function formatPlanCard(plan) {
 function planReplyMarkup(plan) {
   const id = String(plan.id);
   return {
-    inline_keyboard: [[
-      { text: '✅ Approve', callback_data: `plan:approve:${id}`.slice(0, 64) },
-      { text: '✏️ Edit', callback_data: `plan:edit:${id}`.slice(0, 64) },
-      { text: '❌ Reject', callback_data: `plan:reject:${id}`.slice(0, 64) },
-    ]],
+    inline_keyboard: [
+      [
+        { text: '✅ Approve', callback_data: `plan:approve:${id}`.slice(0, 64) },
+        { text: '✏️ Edit', callback_data: `plan:edit:${id}`.slice(0, 64) },
+        { text: '❌ Reject', callback_data: `plan:reject:${id}`.slice(0, 64) },
+      ],
+      [
+        { text: plan.trailEnabled ? '🔁 Trail: ON' : '🔁 Trail: OFF', callback_data: `plan:trail:${id}`.slice(0, 64) },
+      ],
+    ],
   };
 }
 

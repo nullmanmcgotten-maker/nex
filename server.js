@@ -85,7 +85,9 @@ const perpSignalSource = createPerpSignalSource({
 // Phase 6: server-side events + reminders (fires with the browser closed).
 const reminders = createReminderStore({
   dataDir: path.join(__dirname, 'data', 'reminders'),
-  notify: (text) => telegramNotify(text),
+  // When the separate reminders bot sends Telegram reminders itself, do not
+  // also send from the main bot; the bot polls undelivered notifications.
+  notify: process.env.NEXUS_EXTERNAL_REMINDER_BOT === '1' ? null : (text) => telegramNotify(text),
   log: (level, msg, meta) => console.log(`[reminders] ${msg}`, meta ? JSON.stringify(meta) : ''),
 });
 async function syncReminderEvents() {

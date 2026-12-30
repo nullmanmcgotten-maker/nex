@@ -12,15 +12,11 @@ No signal is lost silently. The strongest ones reach the owner quickly, through 
 |---|---|
 | The hub's 30-minute cooldown was per source and coin, so one 1h signal blocked 15m and 4h signals, even opposite ones | Reproduced. Fixed in the patch |
 | After a restart the scanner fetched only 3 candles onto an old cache, leaving a hole that distorts indicators | Found in code. Fixed in the patch |
-| The scanner checks only the newest closed candle, so a signal during an outage is never seen | Open (task T1) |
-| Telegram calls go to the engine, not the hub, so they are not alerted with the rest | Open (task T2) |
-| The Telegram gate rejects calls with a missing side, entry, stop or target, reward under 1.5x, or price too far from entry | Intended. Rejections need a review list (task T3) |
+| The scanner checks only the newest closed candle, so a signal during an outage is never seen | Fixed (T1): `scan-state.json` resumes after the last scanned candle; older candles are logged `MISSED` and never alerted/traded |
+| Telegram calls go to the engine, not the hub, so they are not alerted with the rest | Fixed (T2): `signal-bot/listener.py` reports gated calls to `POST /api/hub/publish` in the background with retries |
+| The Telegram gate rejects calls with a missing side, entry, stop or target, reward under 1.5x, or price too far from entry | Intended. Rejected calls are logged with reasons to `signal-bot/rejects.jsonl` and shown in the hub panel (T3); the gate now judges reward/risk on TP2 (or the only target) |
 
-Apply the patch from the repository root:
-
-```
-git apply fix-missed-signals.patch
-```
+The first two fixes are in the applied `agentsplan/fix-missed-signals.patch`; do not apply it again.
 
 ## 3. Agents
 
@@ -30,9 +26,10 @@ Telegram **bots** send messages and buttons. **Reading** groups stays with your 
 |---|---|---|---|
 | Listener (existing `signal-bot`) | User session | Read groups, parse, gate | No |
 | Signals | `TG_SIGNALS_TOKEN` | Score and alert | No |
-| Trade | `TG_TRADE_TOKEN` | Cards with Approve and Reject | Only by approving a plan |
-| Ops | `TG_OPS_TOKEN` | `/status`, `/kill`, failure alerts | Only to stop |
-| Reminders (later, task T6) | Own token | Event reminders | No |
+| Trade (optional card sender) | `TG_TRADE_TOKEN` | Cards with Approve, Edit, Reject, Trail and engine sizing | Only by approving a plan |
+| Ops | `TG_OPS_TOKEN` | `/status`, `/kill`, `/review`, `/weekly`, failure alerts | Only to stop |
+| Reminders (T6) | `TG_REMINDERS_TOKEN` | Event reminders from the reminder service | No |
+| Reports / Arbitrage (optional) | `TG_REPORTS_TOKEN` / `TG_ARB_TOKEN` | Supervisor, weekly review, AI opinions, shadow arbitrage | No |
 
 ```
 Scanner, patterns, TA ----\
@@ -49,87 +46,92 @@ These are fixed programs. No AI model decides trades.
 
 Needs Node 18+, running on the same machine as NEXUS (its API accepts local calls only).
 
-1. In BotFather, create three bots with `/newbot`.
+1. In BotFather, create bots with `/newbot` for **Signals**, **Ops** and (optionally) **Trade**; give **Reports**, **Arbitrage** and **Reminders** their own tokens too if used.
 2. Open each bot in Telegram and press **Start**, or it cannot message you.
 3. Get your numeric Telegram user ID.
 4. Copy `agents/.env.example` to `agents/.env` and fill it in. Never zip or commit it.
-5. In `server.js`, remove `telegramApprovals.start()`, so you do not get two sets of cards.
-6. In hub settings, turn off the hub's Telegram channel, so you do not get duplicate alerts.
-7. Run `cd agents && npm test && npm start`.
+5. Built-in NEXUS approvals (`telegramApprovals.start()` in `server.js`) remain the card sender by default. Leave `TRADE_BOT_APPROVALS` unset; only set it to `1` if you remove `telegramApprovals.start()` so the same plan is not sent as two cards.
+6. In hub settings, turn off the hub's Telegram channel, so you do not get duplicate alerts from the hub and the Signals bot.
+7. Optional: set `NEXUS_EXTERNAL_REMINDER_BOT=1` on the server so the main bot does not send reminders; the Reminders bot sends them and marks them delivered.
+8. Run `cd agents && npm test && npm start`.
 
 Each token may be polled by one process only.
 
+Note: built-in approvals include Trail; the signals bot's **Plan this trade** button creates a pending plan card through the app.
+
 ## 5. Scoring and tiers
+
+Scoring combines context with the source/setup record. `confidence.gradeOf` grades recorded outcomes for that **source and setup** (results in R after costs):
+
+| Grade | Rule | Points |
+|---|---|---|
+| A | 100+ results and lower 90% confidence bound above 0 | +55 |
+| B | 30+ results with positive average | +35 |
+| C | Anything less, or no history | +0 |
+
+So a new Telegram group starts at C, not B; its own results raise or lower it. Grades are evidence, never permission: only the engine's mode and risk checks decide whether anything is sent.
 
 | Rule | Points |
 |---|---|
-| Any directional signal | 40 |
-| Each other agreeing setup within 4 hours (up to 3) | +10 |
-| 1h to 3h timeframe, or 4h and higher | +10 or +15 |
-| Telegram call that passed the gate | +10 |
-| Each opposing setup on the same or higher timeframe (up to 2) | -20 |
+| Directional signal | +20 |
+| Source/setup evidence grade (above) | +0 / +35 / +55 |
+| Each other agreeing setup within 4 hours (up to 3); all Telegram groups count as one voice | +5 each |
+| Timeframe 1h to 3h, or 4h and higher | +5 or +10 |
+| Telegram call that passed the gate | +5 |
+| Each opposing setup on the same or higher timeframe (up to 2) | -15 each |
 
 | Tier | Score | Action |
 |---|---|---|
-| A | 70 or more | Alert at once |
-| B | 50 to 69 | Alert at once |
+| A | 70 or more | Alert at once, with **Plan this trade** button |
+| B | 50 to 69 | Alert at once, with **Plan this trade** button |
 | C | Under 50 | Hourly digest |
-| MISSED | Expired before processing | Logged |
+| MISSED | Expired before processing | Logged, no alert, no plan |
 
-A and B differ only by label for now. All weights are **starting guesses**. Every signal the agent sees is written to `agents/data/signals.jsonl`. Task T4 adds each outcome (target or stop first, result in R after fees). Once a setup or group has about 100 resolved signals, set its score from those results.
+Every signal the agent sees is written to `agents/data/signals.jsonl`. Task T4's outcome tracker (`lib/outcomes.js`) resolves logged signals against closed candles (stop first when both are touched in one candle, fees subtracted, expiry at 0R) into `agents/data/outcomes.jsonl`; the outcome-based grade feeds the next scoring pass and Agent 3's supervisor report. Weights are starting values and should be reviewed against resolved results.
 
-## 6. Scaffold
+## 6. What is wired
 
 ```
 agents/
-  run.js           starts the agents
-  lib/telegram.js  queued sends, retries, polling
-  lib/nexus.js     calls the local app
-  lib/journal.js   signal log
-  lib/score.js     scoring
-  bots/            signals.js, trade.js, ops.js
-  test/            5 tests
+  run.js              process entry; starts all loops with safe defaults
+  lib/runtime.js      bus wiring: Agent 1/1B -> 2 -> engine preview; outcomes -> 3; 4 -> 6; 7/7B/7C
+  lib/outcomes.js     T4 outcome tracker + persistent store
+  lib/score.js        evidence-weighted scoring
+  lib/models.js       optional AI judge clients (opinions only)
+  lib/arbSource.js    spot/perp price gap monitor
+  lib/telegram.js     queued sends, retries, polling
+  lib/nexus.js        calls the local app (signals, plans, preview, candles, reminders)
+  lib/journal.js      signal log
+  bots/               signals.js, trade.js, ops.js, reminders.js
+  test/               agents + feature tests
 ```
 
-Tested with fake Telegram and app clients only. It has not been run against real bots or your running app.
+- **Agent 1/1B → Agent 2:** hub scanner/pattern signals (with `entry/stop/targets` derived by `entryPlanner`) and Telegram calls become `signal.raw`; Agent 2 checks contracts and calls the engine's `POST /preview` through `/api/engine/agent-preview`. That path never writes the ledger or sends an order. Decisions, including rejections, are recorded on the bus.
+- **Agent 3 supervisor:** `/review`, scheduled every 6 hours and sent to the Reports bot.
+- **Arbitrage Agents 4/6:** spot vs perp scan every 5 minutes (disable with `AGENT_ARB_ENABLED=0`), always `shadow`; alerts go to the Arbitrage/Reports bot and never reach the perp engine path.
+- **AI judges 7/7B/7C:** optional via `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY`; opinions are sent beside alerts and weekly reviews, never used to submit, approve, resize or block.
+- **Signals bot:** A/B alerts + **Plan this trade** button (creates the plan through the app); C digest hourly; MISSED logged only. Owner-only callbacks.
+- **Trade bot:** optional approval surface with engine sizing/warnings, Approve, Edit, Reject, Trail and price-move confirm. Disabled unless `TRADE_BOT_APPROVALS=1`.
+- **Reminders bot (T6):** polls `/api/reminders/notifications`, sends Telegram reminders with its own token, persists sent IDs in `agents/data/reminders-sent.json`, and marks each delivered. The server supports `POST /api/reminders/notifications/{id}/delivered`.
 
-## 7. Developer tasks, in order
+Tested with fake Telegram, app and model clients. Live bots, real engine, testnet orders and restart drills still need operator acceptance.
 
-**T1. Scan every missed candle.** Store the last scanned candle time per coin and timeframe, then evaluate each closed candle after it. Old ones are logged as MISSED, not traded.
-*Done when:* stopping the app for an hour and restarting lists the signals from that hour.
+## 7. Developer tasks
 
-**T2. Report Telegram calls to the hub** from `signal-bot/listener.py`, without blocking the listener:
+**T1. Scan every missed candle.** Done — `scan-state.json` plus missed-candle evaluation in `src/scanner.js`.
+**T2. Report Telegram calls to the hub.** Done — background reporting in `signal-bot/listener.py` / `poster.py`.
+**T3. Review list.** Done — `signal-bot/rejects.py`, `/api/hub/telegram-rejects`, hub panel.
+**T4. Outcome tracking.** Done — `agents/lib/outcomes.js`; every logged signal including skipped/missed has a record; resolved every 10 minutes and published as `trade.outcome`.
+**T5. "Plan this trade" button.** Done — A/B alerts in `agents/bots/signals.js`; owner-only callback creates a plan via `/api/plans`.
+**T6. Reminders bot.** Done — `agents/bots/reminders.js` plus the delivery-ack route.
 
-```python
-import json, urllib.request
+## 8. Before live money
 
-def report_to_hub(sig_id, chat_id, pair, side, price, base="http://127.0.0.1:3000"):
-    body = {"id": f"telegram:{sig_id}", "type": "signal", "source": f"telegram:{chat_id}",
-            "symbol": pair.replace("/", ""), "side": side, "price": str(price)}
-    req = urllib.request.Request(f"{base}/api/hub/publish", data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "X-Nexus-Settings": "1"})
-    with urllib.request.urlopen(req, timeout=5) as res:
-        return json.load(res)
-```
-
-This snippet is untested. Call it with `asyncio.to_thread` and retry failures.
-*Done when:* a test group message produces one alert.
-
-**T3. Review list.** Show every rejected Telegram call with its reason, so you can see whether the gate is too strict.
-
-**T4. Outcome tracking** for every logged signal, including ones you skip.
-
-**T5. "Plan this trade" button** on A and B alerts, which creates a plan card in the app.
-
-**T6. Reminders bot:** send the existing reminder service's messages with their own token.
-
-## 8. Fix before live money
-
-- The card's quantity and risk can differ from the order, because the engine sizes it with its own settings. Set the engine to 0.25% risk, 2% daily loss and 1 open trade.
-- Break-even ignores fees.
-- In `engine/src/venue/binance.rs`, a failed algo order lookup is treated as a missing order.
-- Deleting a Telegram call does not cancel an order already in the engine.
-- Run `cargo test` and the testnet drills.
+- Engine risk defaults were hardened to 0.25% risk per trade, 2% max daily loss, 1 open trade. Confirm the running release binary was rebuilt from this code (`cargo build --release`) and its config matches.
+- Approval cards show the engine's own sizing/quantity, Shadow/Paper warnings and any engine rejection; break-even includes fees; ambiguous Binance algo-order lookup errors are reported/retried rather than treated as a missing stop/order.
+- Deleting a Telegram call still does not cancel an order already in the engine.
+- Run `cargo test --manifest-path engine/Cargo.toml --lib`, `npm test`, the Python suites and the agents tests, then testnet drills before small live size.
+- Live acceptance still requires operator Binance testnet keys, live Telegram, testnet trades and process-restart checks.
 
 ## 9. Rules
 

@@ -35,6 +35,7 @@ function makeClient(overrides = {}) {
     status: async () => ({ halted: false, venue: 'binance-perp', trades: [], modes: [] }),
     submitSignal: async (sig) => { calls.push(['submit', sig]); return { id: sig.id, status: 'APPROVED' }; },
     submitManualSignal: async (sig) => { calls.push(['submitManual', sig]); return { id: sig.id, status: 'APPROVED' }; },
+    previewSignal: async (sig) => { calls.push(['preview', sig]); return { ok: true, mode: 'shadow', will_send: false, qty: '0.1' }; },
     approve: async (id) => { calls.push(['approve', id]); return { id, status: 'APPROVED' }; },
     kill: async (reason) => { calls.push(['kill', reason]); return { halted: true, closed: [] }; },
     getModes: async () => { calls.push(['getModes']); return { modes: [{ source: 'manual', mode: 'auto' }] }; },
@@ -112,6 +113,21 @@ test('buildManualSignal validates and emits string prices, LONG/SHORT sides, req
   assert.match(buildManualSignal({ ...base, expiresInMinutes: 0 }, { now }).error, /expiresInMinutes/);
   assert.match(buildManualSignal({ ...base, expiresAt: now - 1 }, { now }).error, /expiresAt/);
   assert.match(buildManualSignal({ ...base, entryType: 'stop' }, { now }).error, /entryType/);
+});
+
+test('POST /agent-preview runs the shared gate preview and never submits an order', async () => {
+  const client = makeClient();
+  const routes = createEngineRoutes({ client });
+  const h = { 'x-nexus-settings': '1' };
+  const sig = { id: 'nexus:ETHUSDT:15m:ema:long:1', source: 'signal-scanner', venue: 'binance-perp', symbol: 'ETHUSDT', side: 'LONG', stop: '90' };
+  const res = await call(routes, { url: '/api/engine/agent-preview', method: 'POST', headers: h, body: { signal: sig } });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.mode, 'shadow');
+  assert.equal(res.json.will_send, false);
+  assert.deepEqual(client.calls, [['preview', sig]]);
+  assert.equal((await call(routes, { url: '/api/engine/agent-preview' })).status, 405);
+  assert.equal((await call(routes, { url: '/api/engine/agent-preview', method: 'POST', body: { signal: sig } })).status, 403);
+  assert.equal((await call(routes, { url: '/api/engine/agent-preview', method: 'POST', headers: h, body: { signal: 'x' } })).status, 400);
 });
 
 test('POST /signal forwards manual ticket to engine, 400 on bad input, 503 when offline', async () => {

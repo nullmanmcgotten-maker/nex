@@ -142,6 +142,13 @@ test('scanOnce publishes scanner events to the hub with full symbol and dedupes 
   assert.ok(recs.length >= 1);
   assert.equal(recs[0].symbol, 'ARBUSDT');
   assert.match(recs[0].id, /^(scanner|pattern):ARBUSDT:1h:/);
+  // Scanner/pattern records carry entry/stop/targets derived by entryPlanner so
+  // the agents and engine preview can evaluate them like Telegram calls.
+  assert.ok(Number(recs[0].entry) > 0);
+  assert.ok(Number(recs[0].stop) > 0);
+  assert.ok(recs[0].stop !== recs[0].entry);
+  assert.ok(Array.isArray(recs[0].targets) && recs[0].targets.length >= 1);
+  assert.ok(recs[0].targets.every(t => Number(t) > 0));
   // A second scan over the same closed candle must not duplicate.
   const before = hub.list({ limit: 50 }).length;
   await scanner.scanOnce();

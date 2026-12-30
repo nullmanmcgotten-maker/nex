@@ -116,3 +116,20 @@ test('missed records are stored for review without cooldown, alerts or session r
   const r2 = await hub.publish(base({ id: 'missed-2', missed: true, candleTime: 600 }));
   assert.equal(r2.accepted, true, 'missed history is never dropped by cooldown');
 });
+
+test('normalizeRecord keeps bounded entry/stop/targets/setup fields', async () => {
+  const { normalizeRecord } = require('./signalHub');
+  const { record } = normalizeRecord({
+    id: 'telegram:-1:2', source: 'telegram:-1', symbol: 'btcusdt', side: 'LONG', price: '100',
+    setup: 'call', entry: '100', stop: '95', targets: ['102', '110', 'bad', -1],
+  });
+  assert.equal(record.symbol, 'BTCUSDT');
+  assert.equal(record.side, 'long');
+  assert.equal(record.setup, 'call');
+  assert.equal(record.entry, '100');
+  assert.equal(record.stop, '95');
+  assert.deepEqual(record.targets, ['102', '110']);
+  const bad = normalizeRecord({ id: 'x', source: 's', symbol: 'BTCUSDT', side: 'long', stop: 'nope', entry: '-3' }).record;
+  assert.equal(bad.stop, undefined);
+  assert.equal(bad.entry, undefined);
+});

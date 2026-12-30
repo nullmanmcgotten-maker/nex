@@ -116,7 +116,8 @@ def build_hub_record(
     if len(gate.targets) > 1:
         reasons.append("Targets " + " / ".join(dec_str(t) for t in gate.targets))
     if gate.risk_reward is not None:
-        reasons.append(f"Reward/risk {gate.risk_reward:.2f}")
+        label = "TP2" if len(gate.targets) > 1 else "TP"
+        reasons.append(f"Reward/risk to {label} {gate.risk_reward:.2f}")
     hub_id = sig_id if str(sig_id).startswith("telegram:") else f"telegram:{sig_id}"
     return {
         "id": hub_id,
@@ -130,6 +131,11 @@ def build_hub_record(
         "reasons": reasons,
         "createdAt": int(now_ms),
         "expiresAt": int(now_ms + ttl_ms),
+        # Optional levels let the agent outcome tracker grade this source later.
+        "setup": "call",
+        "entry": dec_str(gate.entry_limit),
+        "stop": dec_str(gate.stop),
+        "targets": [dec_str(t) for t in gate.targets],
     }
 
 

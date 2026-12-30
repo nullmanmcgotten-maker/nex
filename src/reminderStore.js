@@ -428,6 +428,15 @@ function createReminderStore(opts = {}) {
 
   function listReminders() { return state.reminders.map(clone); }
   function listEvents() { return state.events.slice().sort((a, b) => a.startsAt - b.startsAt).map(clone); }
+  function markNotificationDelivered(id, channel = 'telegram') {
+    const n = state.notifications.find(x => x.id === id);
+    if (!n) return { ok: false, code: 'not_found', error: 'notification not found' };
+    if (!['inApp', 'push', 'telegram'].includes(channel)) return { ok: false, code: 'bad_channel', error: 'unknown channel' };
+    if (!n.delivered) n.delivered = { inApp: false, push: false, telegram: false };
+    n.delivered[channel] = true;
+    save();
+    return { ok: true, notification: clone(n) };
+  }
   function listNotifications(limit = 50) {
     const n = Math.min(Math.max(Number(limit) || 50, 1), MAX_NOTIFICATIONS);
     return state.notifications.slice(0, n).map(clone);
@@ -742,7 +751,7 @@ function createReminderStore(opts = {}) {
     file, dataDir,
     upsertEvents, upsertEvent, removeEvent, ingestCalendar, ingestCryptoEvents,
     listEvents: () => state.events.slice().sort((a, b) => a.startsAt - b.startsAt).map(clone),
-    listNotifications, getSettings, updateSettings, recordSync,
+    listNotifications, markNotificationDelivered, getSettings, updateSettings, recordSync,
     createReminder, updateReminder, deleteReminder, listReminders,
     tick, tradeGuard, view, startScheduler, stopScheduler,
     _validateReminder: validateReminder, _parseHHMM: parseHHMM, _nextClockTime: nextClockTime,

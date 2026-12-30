@@ -15,6 +15,7 @@
  * POST   /api/reminders/settings        update settings
  * POST   /api/reminders/tick            run scheduler pass now (body.now optional)
  * GET    /api/reminders/guard?at=       high-impact-event trade guard state
+ * POST   /api/reminders/notifications/{id}/delivered
  * POST   /api/reminders/sync            pull calendar/crypto events from Research now
  */
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -181,6 +182,16 @@ function createReminderRoutes({ reminders, syncEvents, log } = {}) {
       if (p === '/api/reminders/notifications') {
         if (m !== 'GET') return send(res, 405, { error: 'Method not allowed' });
         return send(res, 200, { ok: true, notifications: reminders.listNotifications(u.searchParams.get('limit') || 50) });
+      }
+
+      const mNtf = /^\/api\/reminders\/notifications\/([^/]+)\/delivered$/.exec(p);
+      if (mNtf) {
+        if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+        const id = decodeId(mNtf[1]);
+        if (!id) return send(res, 400, { error: 'Invalid notification id' });
+        const body = await readBody(req);
+        const out = reminders.markNotificationDelivered(id, body.channel || 'telegram');
+        return send(res, out.ok ? 200 : (out.code === 'not_found' ? 404 : 400), out);
       }
 
       return send(res, 404, { error: 'Unknown reminders endpoint' });

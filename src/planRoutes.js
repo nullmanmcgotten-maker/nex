@@ -157,6 +157,7 @@ function createPlanRoutes({ plans, getCandles, tradeGuard, log } = {}) {
       const mPreview = /^\/api\/plans\/([^/]+)\/preview$/.exec(p);
       if (mPreview) {
         if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+        await readBody(req);
         const id = decodeId(mPreview[1]);
         if (!id) return send(res, 400, { error: 'Invalid plan id' });
         const out = await plans.refreshPreview(id);

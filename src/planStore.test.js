@@ -81,6 +81,7 @@ test('createPlan persists a full approval card and survives restart', async () =
   assert.match(notes[0].text, /Lost if stop hit/);
   assert.match(notes[0].text, /TP1/);
   assert.deepEqual(notes[0].opts.reply_markup.inline_keyboard[0].map(b => b.callback_data.split(':')[1]), ['approve', 'edit', 'reject']);
+  assert.deepEqual(notes[0].opts.reply_markup.inline_keyboard[1].map(b => b.callback_data.split(':')[1]), ['trail']);
 
   // Same signal id -> same deterministic plan id, no duplicate
   const again = await store.createPlan({ signal: signal(), candles: ramp(), settings });

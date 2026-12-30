@@ -123,3 +123,31 @@ test('events, reminders, views, settings, tick and delete through routes', async
   assert.equal(res.statusCode, 200);
   assert.equal(store.listReminders().length, 0);
 });
+
+test('notification delivery ack marks only that channel and rejects bad input', async () => {
+  const { call, store } = setup();
+  let res = await call({
+    method: 'POST', url: '/api/reminders/events', headers: H,
+    body: { event: { id: 'u1', title: 'Meeting', startsAt: T('2026-12-29T12:00:00Z'), category: 'user', impact: 'low' } },
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  res = await call({ method: 'POST', url: '/api/reminders/reminders', headers: H, body: { eventId: 'u1', offsetMinutes: 0, channels: { inApp: true, telegram: true } } });
+  assert.equal(res.statusCode, 200, res.body);
+  res = await call({ method: 'POST', url: '/api/reminders/tick', headers: H, body: { now: T('2026-12-29T12:00:00Z') } });
+  assert.equal(res.statusCode, 200, res.body);
+  const list = await call({ url: '/api/reminders/notifications' });
+  const nid = list.json().notifications[0].id;
+  const before = store.listNotifications()[0].delivered;
+  res = await call({ method: 'POST', url: `/api/reminders/notifications/${encodeURIComponent(nid)}/delivered`, headers: H, body: { channel: 'push' } });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().notification.delivered.push, true);
+  assert.equal(res.json().notification.delivered.inApp, before.inApp);
+  assert.equal(res.json().notification.delivered.telegram, before.telegram);
+  assert.equal(store.listNotifications()[0].delivered.push, true);
+  res = await call({ method: 'POST', url: '/api/reminders/notifications/nope/delivered', headers: H, body: {} });
+  assert.equal(res.statusCode, 404);
+  res = await call({ method: 'POST', url: `/api/reminders/notifications/${encodeURIComponent(nid)}/delivered`, headers: H, body: { channel: 'fax' } });
+  assert.equal(res.statusCode, 400);
+  res = await call({ url: `/api/reminders/notifications/${encodeURIComponent(nid)}/delivered` });
+  assert.equal(res.statusCode, 405);
+});

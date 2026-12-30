@@ -14,8 +14,13 @@ function createAgent2(bus, engine, { isHalted = () => false } = {}) {
     else if (!problems.length) {
       try {
         const res = await engine.submit(s);
-        action = 'submitted';
-        detail = (res && res.status) || '';
+        if (res && res.ok === false) {
+          action = 'rejected';
+          detail = `engine:${res.code || res.reason || 'rejected'}`;
+        } else {
+          action = 'submitted';
+          detail = res && res.mode ? `preview ${res.mode}${res.will_send === false ? ' (no order)' : ''}` : ((res && res.status) || '');
+        }
       } catch (e) {
         action = 'error'; // Unknown result: resend only with the same id.
         detail = e.message;

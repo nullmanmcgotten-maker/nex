@@ -1,9 +1,11 @@
 """Hard gate for Telegram signals.
 
 `tradeable(parsed)` is the structural gate: every field must be present and
-explicit, levels must be on the correct side, and the first target must pay at
-least 1.5x the risk. No confidence score can bypass it and a side is never
-inferred.
+explicit, levels must be on the correct side, and the judged reward target
+(TP2 when two or more targets are stated, otherwise the only target) must pay
+at least 1.5x the risk. The nearest target is kept as `take_profit` for the
+single-target engine order, while `reward_target` records the level the gate
+judged. No confidence score can bypass it and a side is never inferred.
 
 `passes_market(gate, market)` is the second stage once real market data is
 available: the symbol must exist, have enough volume, and price must be near
@@ -42,7 +44,8 @@ class GateResult:
     entry_min: Optional[Decimal] = None
     entry_max: Optional[Decimal] = None
     stop: Optional[Decimal] = None
-    take_profit: Optional[Decimal] = None
+    take_profit: Optional[Decimal] = None  # nearest stated target (sent to engine)
+    reward_target: Optional[Decimal] = None  # TP2 / only target used for reward/risk
     targets: List[Decimal] = field(default_factory=list)
     risk_reward: Optional[Decimal] = None
     checks: List[str] = field(default_factory=list)
@@ -95,6 +98,7 @@ def tradeable(parsed: ParsedSignal) -> GateResult:
         return _fail("target_invalid", checks)
     targets = list(parsed.targets)
     take_profit = targets[0]
+    reward_target = targets[1] if len(targets) > 1 else targets[0]
     checks.append("targets")
 
     # 5. Levels on the correct side.
@@ -113,9 +117,11 @@ def tradeable(parsed: ParsedSignal) -> GateResult:
             return _fail("target_wrong_side", checks)
     checks.append("levels_correct_side")
 
-    # 6. Reward/risk on the first target, using the least favourable zone edge.
+    # 6. Reward/risk judged on TP2 (or the only target), using the least
+    # favourable zone edge. The nearest target is still what the single-target
+    # engine order receives as take_profit.
     risk = abs(entry_limit - stop)
-    reward = abs(take_profit - entry_limit)
+    reward = abs(reward_target - entry_limit)
     if risk <= 0:
         return _fail("stop_wrong_side", checks)
     rr = reward / risk
@@ -129,6 +135,7 @@ def tradeable(parsed: ParsedSignal) -> GateResult:
             entry_max=entry_max,
             stop=stop,
             take_profit=take_profit,
+            reward_target=reward_target,
             targets=targets,
             risk_reward=rr,
         )
@@ -143,6 +150,7 @@ def tradeable(parsed: ParsedSignal) -> GateResult:
         entry_max=entry_max,
         stop=stop,
         take_profit=take_profit,
+        reward_target=reward_target,
         targets=targets,
         risk_reward=rr,
         checks=checks,

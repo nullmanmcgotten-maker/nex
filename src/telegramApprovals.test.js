@@ -145,6 +145,44 @@ test('reject and edit callbacks are handled and only the owner can use them', as
   assert.equal(planCalls.length, 1);
 });
 
+test('owner Trail toggle flips trailEnabled on a pending plan only', async () => {
+  const patched = [];
+  let current = { id: 'pl_t', status: 'pending', trailEnabled: true };
+  const plans = {
+    async approve() { return { ok: true }; },
+    async reject() { return { ok: true }; },
+    get(id) { return id === current.id ? current : null; },
+    async patchPlan(id, patch) {
+      patched.push({ id, patch });
+      current = { ...current, trailEnabled: !!patch.trailEnabled };
+      return { ok: true, plan: current };
+    },
+  };
+  const dir = tmpDir();
+  const answers = [];
+  const tg = createTelegramApprovals({
+    plans, dataDir: dir, ownerIds: [OWNER], pollTimeoutSec: 0,
+    api: async (method, payload) => {
+      if (method === 'answerCallbackQuery') answers.push(payload);
+      return true;
+    },
+  });
+  const out = await tg.handleUpdate(cbUpdate(1, OWNER, 'plan:trail:pl_t'));
+  assert.equal(out.action, 'trail');
+  assert.deepEqual(patched[0], { id: 'pl_t', patch: { trailEnabled: false } });
+  assert.match(answers[0].text, /Trail OFF/);
+
+  // Non-owner cannot toggle.
+  await tg.handleUpdate(cbUpdate(2, 999, 'plan:trail:pl_t'));
+  assert.equal(patched.length, 1);
+
+  // Settled plan is refused without patching.
+  current = { id: 'pl_t', status: 'filled', trailEnabled: false };
+  const again = await tg.handleUpdate(cbUpdate(3, OWNER, 'plan:trail:pl_t'));
+  assert.equal(again.result.ok, false);
+  assert.equal(patched.length, 1);
+});
+
 test('pollOnce processes only callback updates once and persists the offset across restart', async () => {
   const dir = tmpDir();
   const calls = [];
