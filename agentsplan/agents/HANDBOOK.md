@@ -50,7 +50,7 @@ There is no Agent 5; the number is left free.
 
 | Grade | Rule (per source and setup, results in R after costs) | Meaning |
 |---|---|---|
-| A | 100 or more results and the lower confidence bound is above 0 | Priority alert, may be promoted |
+| A | 100 or more results and the lower confidence bound is above 0 | Priority alert; manual review only (never auto-promoted by the agents) |
 | B | 30 or more results with a positive average | Approve each |
 | C | Anything else | Shadow |
 
@@ -74,7 +74,7 @@ Each bot has its own token and only one process polling it. Accept commands from
 
 - `lib/bus.js` (event log and permissions), `lib/contracts.js` (tradeable check), `lib/confidence.js`, one file per agent.
 - `lib/runtime.js` wires Agents 1/1B → 2 (engine preview only, never orders) → bus, outcomes → Agent 3 supervisor, Agent 4 → Agent 6 (shadow) and optional AI judges 7/7B/7C.
-- `lib/outcomes.js` resolves logged signals against closed candles into `agents/data/outcomes.jsonl`; grades feed scoring and the supervisor.
+- `lib/outcomes.js` resolves logged signals against closed candles into `agents/data/outcomes.jsonl`: market entries fill on the first candle, limit entries only when the limit prints (otherwise `unfilled`, 0R and excluded from grades), tiered plans use TP1/TP2/runner with fee-aware break-even and the engine trail, and fees/slippage use the real per-side rates; grades feed scoring and the supervisor.
 - Bots: `signals.js` (A/B alerts + **Plan this trade**, C digest, MISSED log), `trade.js` (optional cards with engine sizing, Edit, Trail, Approve, Reject), `ops.js` (/status, /kill, /review, /weekly), `reminders.js` (separate token, persistent dedupe).
 - Scanner/pattern hub records now include `entry/stop/targets` derived with `entryPlanner.js`; Telegram calls include the same levels.
 - Built-in server approvals remain the default card sender; the Trade bot does not start cards unless `TRADE_BOT_APPROVALS=1` and built-in approvals are disabled.

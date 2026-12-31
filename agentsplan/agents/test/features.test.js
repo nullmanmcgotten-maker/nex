@@ -72,50 +72,86 @@ test('score uses recorded source/setup outcomes instead of starting Telegram cal
   assert.equal(withConfluence.agree, 1, 'only the distinct scanner setup counts, not the other Telegram groups');
 });
 
-test('level extraction and outcome tracking resolve target, stop-first, stop-first tie and expiry', async () => {
+test('level extraction and outcome tracking follow entry fill, tiered exits, break-even and real fees', async () => {
   const dir = tmpDir('outcomes-');
   const created = 1_700_000_000_000;
   const row = {
-    id: 'sig-1', symbol: 'BTCUSDT', side: 'long', timeframe: '1h', source: 'telegram:-1',
-    setup: 'call', entry: '100', stop: '95', targets: ['105', '110'], createdAt: created, tier: 'B',
+    id: 'sig-1', symbol: 'BTCUSDT', side: 'long', timeframe: '1h', source: 'signal-scanner',
+    setup: 'ema', entry: '100', stop: '95', targets: ['105', '110'], createdAt: created, tier: 'B',
   };
   const lv = levelsFor(row, candlesFor(created));
   assert.equal(lv.entry, 100);
   assert.equal(lv.stop, 95);
   assert.equal(lv.target, 105);
   assert.equal(lv.rewardR, 1);
+  assert.equal(lv.entryType, 'market');
+  assert.equal(lv.exitPlan, 'tiered');
+  assert.deepEqual(lv.split, [40, 30, 30]);
+  assert.equal(lv.be, 100.2, 'fee-aware break-even at 2 x (fee+slippage)');
+  assert.equal(lv.feeRate, 0.0005);
+  assert.equal(lv.slippageRate, 0.0005);
 
-  // TP first
+  // Full tiered plan: TP1 40% at 105, TP2 30% at 110, runner 30% trails at 107.
+  // ATR from pre-candles is 2 -> trail distance 2 * 1.5 = 3.
   {
     const journal = memJournal([row]);
     const outcomes = createOutcomeStore(path.join(dir, 'o1.jsonl'));
-    const candles = candlesFor(created, [{ t: created + 3600_000, h: 106, l: 99, c: 105 }]);
-    const res = await trackOutcomes({ journal, outcomes, candlesFor: async () => ({ ok: true, candles }), now: () => created + 2 * 3600_000 });
+    const candles = candlesFor(created, [
+      { t: created + 1 * 3600_000, h: 106, l: 101, c: 105 },
+      { t: created + 2 * 3600_000, h: 111, l: 101, c: 110 },
+      { t: created + 3 * 3600_000, h: 108, l: 106, c: 106 },
+    ]);
+    const res = await trackOutcomes({ journal, outcomes, candlesFor: async () => ({ ok: true, candles }), now: () => created + 4 * 3600_000 });
     assert.equal(res.resolved, 1);
     const o = outcomes.get('sig-1');
-    assert.equal(o.exit, 'tp');
-    assert.equal(o.r, 0.95, '1R minus 0.05R costs');
+    assert.equal(o.filled, true);
+    assert.equal(o.exit, 'trail_stop');
+    assert.deepEqual(o.exits.map(x => x.reason), ['tp1', 'tp2', 'trail_stop']);
+    assert.deepEqual(o.exits.map(x => x.pct), [40, 30, 30]);
+    // Gross: 0.4*1R + 0.3*2R + 0.3*(7/5)R = 1.42R.
+    // Fees: entry 100*0.001/5 = 0.02R, exits (105*.4 + 110*.3 + 107*.3)*0.001/5 = 0.02142R.
+    assert.ok(Math.abs(o.feesR - 0.04142) < 1e-6, `feesR=${o.feesR}`);
+    assert.ok(Math.abs(o.r - 1.3786) < 1e-4, `r=${o.r}`);
     assert.equal(o.tier, 'B');
+  }
+  // TP1 then fee-aware break-even on the remaining 60%.
+  {
+    const journal = memJournal([row]);
+    const outcomes = createOutcomeStore(path.join(dir, 'o1b.jsonl'));
+    const candles = candlesFor(created, [
+      { t: created + 1 * 3600_000, h: 106, l: 101, c: 105 },
+      { t: created + 2 * 3600_000, h: 104, l: 100, c: 100.1 },
+    ]);
+    const res = await trackOutcomes({ journal, outcomes, candlesFor: async () => ({ ok: true, candles }), now: () => created + 3 * 3600_000 });
+    assert.equal(res.resolved, 1);
+    const o = outcomes.get('sig-1');
+    assert.equal(o.exit, 'break_even');
+    assert.deepEqual(o.exits.map(x => x.reason), ['tp1', 'break_even']);
+    assert.ok(Math.abs(o.exits[1].price - 100.2) < 1e-9);
+    assert.equal(o.filled, true);
   }
   // Stop touched in the same candle as the target: conservative stop-first.
   {
     const journal = memJournal([row]);
     const outcomes = createOutcomeStore(path.join(dir, 'o2.jsonl'));
-    const candles = candlesFor(created, [{ t: created + 3600_000, h: 106, l: 94, c: 104 }]);
+    const candles = candlesFor(created, [{ t: created + 1 * 3600_000, h: 106, l: 94, c: 104 }]);
     const res = await trackOutcomes({ journal, outcomes, candlesFor: async () => ({ ok: true, candles }), now: () => created + 2 * 3600_000 });
     assert.equal(res.resolved, 1);
     assert.equal(outcomes.get('sig-1').exit, 'stop');
-    assert.equal(outcomes.get('sig-1').r, -1.05);
+    // -1R gross minus entry 0.02R and exit 95*0.001/5 = 0.019R.
+    assert.ok(Math.abs(outcomes.get('sig-1').r - (-1.039)) < 1e-6, `r=${outcomes.get('sig-1').r}`);
   }
-  // No hit and older than max age: expires at break-even, not minus fees.
+  // No hit and older than max age: mark to last close with real exit fees.
   {
     const journal = memJournal([row]);
     const outcomes = createOutcomeStore(path.join(dir, 'o3.jsonl'));
     const candles = candlesFor(created, [{ t: created + 3600_000, h: 103, l: 98, c: 101 }]);
     const res = await trackOutcomes({ journal, outcomes, candlesFor: async () => ({ ok: true, candles }), now: () => created + 8 * 86400_000 });
     assert.equal(res.resolved, 1);
-    assert.equal(outcomes.get('sig-1').exit, 'expired');
-    assert.equal(outcomes.get('sig-1').r, 0);
+    const o = outcomes.get('sig-1');
+    assert.equal(o.exit, 'expired');
+    // (101-100)/5 = 0.2R gross minus 0.02R entry and 101*0.001/5 = 0.0202R exit.
+    assert.ok(Math.abs(o.r - 0.1598) < 1e-4, `r=${o.r}`);
   }
   // Stored outcomes persist across restart and are not re-resolved.
   {
@@ -126,6 +162,75 @@ test('level extraction and outcome tracking resolve target, stop-first, stop-fir
     const b = createOutcomeStore(file);
     assert.equal(b.rows.length, 1);
     assert.equal(b.get('x').r, 1);
+  }
+});
+
+test('outcome tracker requires limit entry fill and charges plan fee/slippage rates', async () => {
+  const dir = tmpDir('outcomes-fill-');
+  const created = 1_700_000_000_000;
+  const base = {
+    symbol: 'BTCUSDT', side: 'long', timeframe: '1h', source: 'telegram:-1', setup: 'call',
+    entry: '100', stop: '95', targets: ['110'], exitPlan: 'single', takeProfit: '110',
+    createdAt: created, tier: 'B',
+  };
+  // Limit entry never traded (low stays above 100) even though the target prints.
+  {
+    const journal = memJournal([{ ...base, id: 'unfilled-1' }]);
+    const outcomes = createOutcomeStore(path.join(dir, 'u1.jsonl'));
+    const candles = candlesFor(created, [{ t: created + 3600_000, h: 112, l: 101, c: 111 }]);
+    const res = await trackOutcomes({ journal, outcomes, candlesFor: async () => ({ ok: true, candles }), now: () => created + 8 * 86400_000 });
+    assert.equal(res.resolved, 1);
+    const o = outcomes.get('unfilled-1');
+    assert.equal(o.filled, false);
+    assert.equal(o.exit, 'unfilled');
+    assert.equal(o.r, 0);
+    assert.equal(o.feesR, 0);
+    assert.equal(o.costR, 0);
+    assert.deepEqual(o.exits, []);
+  }
+  // Limit fills on a later retrace, then the single target pays with real costs.
+  {
+    const journal = memJournal([{ ...base, id: 'filled-1' }]);
+    const outcomes = createOutcomeStore(path.join(dir, 'u2.jsonl'));
+    const candles = candlesFor(created, [
+      { t: created + 1 * 3600_000, h: 112, l: 101, c: 111 },
+      { t: created + 2 * 3600_000, h: 102, l: 99, c: 102 },
+      { t: created + 3 * 3600_000, h: 111, l: 101, c: 110 },
+    ]);
+    const res = await trackOutcomes({ journal, outcomes, candlesFor: async () => ({ ok: true, candles }), now: () => created + 4 * 3600_000 });
+    assert.equal(res.resolved, 1);
+    const o = outcomes.get('filled-1');
+    assert.equal(o.filled, true);
+    assert.equal(o.entryType, 'limit');
+    assert.equal(o.exit, 'tp');
+    assert.equal(o.exits[0].price, 110);
+    // 2R gross minus entry 0.02R and exit 110*0.001/5 = 0.022R -> 1.958R (not flat 0.05R).
+    assert.ok(Math.abs(o.r - 1.958) < 1e-4, `r=${o.r}`);
+    assert.ok(Math.abs(o.feesR - 0.042) < 1e-6, `feesR=${o.feesR}`);
+  }
+  // Custom fee/slippage rates are honoured (and unfilled signals do not enter grades).
+  {
+    const journal = memJournal([{ ...base, id: 'custom-1', feeRate: 0.001, slippageRate: 0 }]);
+    const outcomes = createOutcomeStore(path.join(dir, 'u3.jsonl'));
+    const candles = candlesFor(created, [
+      { t: created + 1 * 3600_000, h: 102, l: 99, c: 101 },
+      { t: created + 2 * 3600_000, h: 111, l: 101, c: 110 },
+    ]);
+    await trackOutcomes({ journal, outcomes, candlesFor: async () => ({ ok: true, candles }), now: () => created + 3 * 3600_000 });
+    const o = outcomes.get('custom-1');
+    assert.equal(o.feeRate, 0.001);
+    assert.equal(o.slippageRate, 0);
+    // 2R minus entry 100*0.001/5=0.02R and exit 110*0.001/5=0.022R.
+    assert.ok(Math.abs(o.r - 1.958) < 1e-4, `r=${o.r}`);
+    const { gradeOf } = require('../lib/confidence');
+    const rows = [
+      { source: 'telegram:-1', setup: 'call', exit: 'tp', filled: true, r: 2 },
+      { source: 'telegram:-1', setup: 'call', exit: 'tp', filled: true, r: 1 },
+      { source: 'telegram:-1', setup: 'call', exit: 'unfilled', filled: false, r: 0 },
+    ];
+    const g = gradeOf(rows, 'telegram:-1', 'call');
+    assert.equal(g.n, 2, 'unfilled limit signals are not trades in the grade');
+    assert.equal(g.mean, 1.5);
   }
 });
 

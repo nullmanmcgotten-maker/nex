@@ -111,13 +111,13 @@ def build_hub_record(
     symbol = pair.replace("/", "").replace("-", "").replace("_", "")
     reasons = [
         f"Telegram {gate.side} call @ {dec_str(gate.entry_limit)}",
-        f"Stop {dec_str(gate.stop)} · TP1 {dec_str(gate.take_profit)}",
+        f"Stop {dec_str(gate.stop)} · Target {dec_str(gate.take_profit)}",
     ]
     if len(gate.targets) > 1:
         reasons.append("Targets " + " / ".join(dec_str(t) for t in gate.targets))
     if gate.risk_reward is not None:
-        label = "TP2" if len(gate.targets) > 1 else "TP"
-        reasons.append(f"Reward/risk to {label} {gate.risk_reward:.2f}")
+        label = "TP1" if len(gate.targets) > 1 else "TP"
+        reasons.append(f"Reward/risk to {label} {gate.risk_reward:.2f} (target sent)")
     hub_id = sig_id if str(sig_id).startswith("telegram:") else f"telegram:{sig_id}"
     return {
         "id": hub_id,
@@ -134,8 +134,12 @@ def build_hub_record(
         # Optional levels let the agent outcome tracker grade this source later.
         "setup": "call",
         "entry": dec_str(gate.entry_limit),
+        "entryType": "limit",
         "stop": dec_str(gate.stop),
         "targets": [dec_str(t) for t in gate.targets],
+        # The engine order is a single take-profit at the nearest target.
+        "exitPlan": "single",
+        "takeProfit": dec_str(gate.take_profit),
     }
 
 

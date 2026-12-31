@@ -14,8 +14,11 @@ function createAgent3(bus) {
       const sources = pairs.map((p) => {
         const [source, setup] = JSON.parse(p);
         const g = gradeOf(outcomes, source, setup);
-        const proposal = g.n >= 30 && g.mean <= 0 ? 'move to shadow' : g.grade === 'A' ? 'eligible for promotion' : 'keep';
-        return { source, setup, ...g, proposal };
+        const unfilled = outcomes.filter((o) => o.source === source && o.setup === setup &&
+          (o.exit === 'unfilled' || o.filled === false)).length;
+        // Manual review only: nothing here promotes a source to auto.
+        const proposal = g.n >= 30 && g.mean <= 0 ? 'move to shadow' : g.grade === 'A' ? 'eligible for manual review (never auto)' : 'keep';
+        return { source, setup, ...g, unfilled, proposal };
       });
       const report = { id, rejected, sources };
       await bus.publish('agent3', 'supervisor.report', report);

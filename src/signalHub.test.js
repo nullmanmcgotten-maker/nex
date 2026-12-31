@@ -122,6 +122,7 @@ test('normalizeRecord keeps bounded entry/stop/targets/setup fields', async () =
   const { record } = normalizeRecord({
     id: 'telegram:-1:2', source: 'telegram:-1', symbol: 'btcusdt', side: 'LONG', price: '100',
     setup: 'call', entry: '100', stop: '95', targets: ['102', '110', 'bad', -1],
+    entryType: 'limit', exitPlan: 'single', takeProfit: '102', feeRate: 0.0005, slippageRate: 0.0005,
   });
   assert.equal(record.symbol, 'BTCUSDT');
   assert.equal(record.side, 'long');
@@ -129,6 +130,10 @@ test('normalizeRecord keeps bounded entry/stop/targets/setup fields', async () =
   assert.equal(record.entry, '100');
   assert.equal(record.stop, '95');
   assert.deepEqual(record.targets, ['102', '110']);
+  assert.equal(record.entryType, 'limit');
+  assert.equal(record.exitPlan, 'single');
+  assert.equal(record.takeProfit, '102');
+  assert.equal(record.feeRate, 0.0005);
   const bad = normalizeRecord({ id: 'x', source: 's', symbol: 'BTCUSDT', side: 'long', stop: 'nope', entry: '-3' }).record;
   assert.equal(bad.stop, undefined);
   assert.equal(bad.entry, undefined);

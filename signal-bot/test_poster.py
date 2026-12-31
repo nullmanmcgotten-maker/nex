@@ -200,10 +200,13 @@ class HubClientTests(unittest.TestCase):
         self.assertEqual(rec["price"], "65200")
         self.assertEqual(rec["expiresAt"], 6000)
         self.assertTrue(any("Stop 64000" in r for r in rec["reasons"]))
-        # Gate judges TP2 (72000 vs entry 65200 / stop 64000); TP1 stays the engine target.
-        self.assertTrue(any("Reward/risk to TP2" in r for r in rec["reasons"]))
+        # Gate judges the target actually sent (TP1 67500 vs entry 65200 / stop 64000).
+        self.assertTrue(any("Reward/risk to TP1" in r and "target sent" in r for r in rec["reasons"]))
         self.assertEqual(rec["setup"], "call")
         self.assertEqual(rec["entry"], "65200")
+        self.assertEqual(rec["entryType"], "limit")
+        self.assertEqual(rec["exitPlan"], "single")
+        self.assertEqual(rec["takeProfit"], "67500")
         self.assertEqual(rec["stop"], "64000")
         self.assertEqual(rec["targets"], ["67500", "72000"])
         with self.assertRaises(ValueError):

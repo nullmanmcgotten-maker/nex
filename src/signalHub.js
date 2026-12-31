@@ -129,6 +129,22 @@ function normalizeRecord(input, opts = {}) {
     const targets = input.targets.map(t => Number(t)).filter(t => Number.isFinite(t) && t > 0).slice(0, 8);
     if (targets.length) record.targets = targets.map(String);
   }
+  // Exit-plan metadata for the outcome tracker (same levels the engine receives).
+  if (input.entryType === 'limit' || input.entryType === 'market') record.entryType = input.entryType;
+  if (input.exitPlan === 'single' || input.exitPlan === 'tiered') record.exitPlan = input.exitPlan;
+  if (input.takeProfit != null && Number.isFinite(Number(input.takeProfit)) && Number(input.takeProfit) > 0) {
+    record.takeProfit = String(input.takeProfit);
+  }
+  if (typeof input.trailEnabled === 'boolean') record.trailEnabled = input.trailEnabled;
+  if (Array.isArray(input.split)) {
+    const split = input.split.map(Number);
+    if (split.length === 3 && split.every(x => Number.isFinite(x) && x > 0) &&
+        Math.abs(split.reduce((a, b) => a + b, 0) - 100) < 1e-6) record.split = split;
+  }
+  if (['atr', 'pct', 'swing'].includes(input.trailMode)) record.trailMode = input.trailMode;
+  for (const k of ['atr', 'feeRate', 'slippageRate']) {
+    if (input[k] != null && Number.isFinite(Number(input[k])) && Number(input[k]) >= 0) record[k] = Number(input[k]);
+  }
   return { record };
 }
 

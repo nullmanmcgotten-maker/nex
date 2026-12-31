@@ -75,7 +75,21 @@ function agentLevels(symbol, side, timeframe, price, reasons, slice) {
       .filter(x => Number.isFinite(x) && x > 0)
       .map(x => String(x));
     if (!(Number(out.plan.stop) > 0) || !targets.length) return {};
-    return { entry: String(out.plan.entryPrice), stop: String(out.plan.stop), targets };
+    const plan = out.plan;
+    return {
+      entry: String(plan.entryPrice),
+      stop: String(plan.stop),
+      targets,
+      entryType: plan.entry?.type === 'limit' ? 'limit' : 'market',
+      exitPlan: plan.trailEnabled ? 'tiered' : 'single',
+      takeProfit: targets[0],
+      trailEnabled: !!plan.trailEnabled,
+      split: Array.isArray(plan.split) ? plan.split : undefined,
+      trailMode: plan.trail?.mode,
+      atr: Number(plan.context?.atr ?? plan.atr) || undefined,
+      feeRate: Number(plan.feeRate),
+      slippageRate: Number(plan.slippageRate),
+    };
   } catch (_) { return {}; }
 }
 

@@ -87,7 +87,7 @@ So a new Telegram group starts at C, not B; its own results raise or lower it. G
 | C | Under 50 | Hourly digest |
 | MISSED | Expired before processing | Logged, no alert, no plan |
 
-Every signal the agent sees is written to `agents/data/signals.jsonl`. Task T4's outcome tracker (`lib/outcomes.js`) resolves logged signals against closed candles (stop first when both are touched in one candle, fees subtracted, expiry at 0R) into `agents/data/outcomes.jsonl`; the outcome-based grade feeds the next scoring pass and Agent 3's supervisor report. Weights are starting values and should be reviewed against resolved results.
+Every signal the agent sees is written to `agents/data/signals.jsonl`. Task T4's outcome tracker (`lib/outcomes.js`) resolves logged signals against closed candles into `agents/data/outcomes.jsonl`: market entries fill on the first candle, limit entries only if the limit price actually trades (otherwise `unfilled`, 0R, excluded from grades), tiered plans fill TP1/TP2/runner per the real split with the stop moved to fee-aware break-even after TP1 and the engine trail after TP2, and real per-side fee + slippage rates are charged on entry and every exit notional (stop first when both stop and target are touched in one candle; expiry marks to the last close). The outcome-based grade feeds the next scoring pass and Agent 3's supervisor report; unfilled signals are reported as evidence but never counted as trades, and no source is auto-promoted (manual review only after the testnet/paper acceptance). Weights are starting values and should be reviewed against resolved results.
 
 ## 6. What is wired
 

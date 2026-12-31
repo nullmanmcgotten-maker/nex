@@ -19,12 +19,20 @@ function createSignalsAgent({ nexus, bot, journal, chatId, outcomes, onAlert, no
     if (!res.ok) throw new Error(res.error || 'hub unavailable');
     const all = [...res.signals].sort((a, b) => a.createdAt - b.createdAt);
     for (const sig of all) {
+      const planMeta = (s) => {
+        const out = {};
+        for (const k of ['entryType', 'exitPlan', 'takeProfit', 'split', 'trailEnabled', 'trailMode', 'atr', 'feeRate', 'slippageRate']) {
+          if (s[k] !== undefined) out[k] = s[k];
+        }
+        return out;
+      };
       if (journal.has(sig.id) || sig.type !== 'signal' || sig.missed) {
         if (sig.missed && !journal.has(sig.id)) {
           const { score, tier, why, grade, n } = scoreSignal(sig, all, { outcomes: outcomes ? outcomes.rows : [] });
           journal.add({
             id: sig.id, symbol: sig.symbol, side: sig.side, timeframe: sig.timeframe, source: sig.source,
             setup: setupOf(sig), price: sig.price, entry: sig.entry, stop: sig.stop, targets: sig.targets,
+            ...planMeta(sig),
             reasons: sig.reasons || [], createdAt: sig.createdAt, candleTime: sig.candleTime || null, score, tier: 'MISSED', why: why.slice(0, 4),
             grade, evidenceN: n, token: planToken(sig.id),
           });
@@ -35,6 +43,7 @@ function createSignalsAgent({ nexus, bot, journal, chatId, outcomes, onAlert, no
       const row = {
         id: sig.id, symbol: sig.symbol, side: sig.side, timeframe: sig.timeframe, source: sig.source,
         setup: setupOf(sig), price: sig.price, entry: sig.entry, stop: sig.stop, targets: sig.targets,
+        ...planMeta(sig),
         reasons: sig.reasons || [], createdAt: sig.createdAt, candleTime: sig.candleTime || null, score, tier, why: why.slice(0, 4),
         grade, evidenceN: n, token: planToken(sig.id),
       };

@@ -65,7 +65,7 @@ function formatReview(report) {
     .map(([reason, n]) => `${reason}: ${n}`).join(', ') || 'none';
   const lines = [`Supervisor report ${report.id}`, `Rejected / not submitted: ${rejected}`];
   for (const s of report.sources || []) {
-    lines.push(`${s.source} / ${s.setup}: grade ${s.grade} n=${s.n} avg=${s.mean == null ? '—' : Number(s.mean).toFixed(2)}R → ${s.proposal}`);
+    lines.push(`${s.source} / ${s.setup}: grade ${s.grade} n=${s.n} avg=${s.mean == null ? '—' : Number(s.mean).toFixed(2)}R${s.unfilled ? ` unfilled=${s.unfilled}` : ''} → ${s.proposal}`);
   }
   if (!report.sources || !report.sources.length) lines.push('No resolved outcomes yet — sources stay C until results accrue.');
   return lines.join('\n').slice(0, 3500);
@@ -164,18 +164,23 @@ function createRuntime(opts = {}) {
       const targets = Array.isArray(sig.targets) ? sig.targets.map(Number).filter(x => Number.isFinite(x)) : [];
       const expiresAt = Number(sig.expiresAt) || Number(sig.createdAt) + 3_600_000;
       let ok = false;
+      const extra = {};
+      for (const k of ['entryType', 'exitPlan', 'takeProfit', 'split', 'trailEnabled', 'trailMode', 'atr', 'feeRate', 'slippageRate']) {
+        if (sig[k] !== undefined) extra[k] = sig[k];
+      }
       if (String(sig.source).startsWith('telegram')) {
         const parts = String(sig.id).split(':');
         const chatId = String(sig.source).replace(/^telegram:/, '') || parts[1];
         const messageId = parts[2] || sig.id;
         const rev = parts[3] && /^e\d+$/.test(parts[3]) ? parts[3] : 0;
-        ok = await agent1b.emit({ chatId, messageId, revision: rev, symbol: sig.symbol, side: sig.side, entry, stop, targets, expiresAt });
+        ok = await agent1b.emit({ chatId, messageId, revision: rev, symbol: sig.symbol, side: sig.side, entry, stop, targets, expiresAt, ...extra });
       } else {
         const setup = sig.setup || hubKind(sig);
         const candleTime = Number(sig.candleTime) || idTailNumber(sig.id) || Number(sig.createdAt);
         ok = await agent1.emit({
           symbol: sig.symbol, timeframe: sig.timeframe, side: sig.side, setup, candleTime,
           entry, stop, targets, expiresAt, source: sig.source, createdAt: Number(sig.createdAt) || now(),
+          ...extra,
         });
       }
       if (ok) emitted++;

@@ -1,11 +1,11 @@
 """Hard gate for Telegram signals.
 
 `tradeable(parsed)` is the structural gate: every field must be present and
-explicit, levels must be on the correct side, and the judged reward target
-(TP2 when two or more targets are stated, otherwise the only target) must pay
-at least 1.5x the risk. The nearest target is kept as `take_profit` for the
-single-target engine order, while `reward_target` records the level the gate
-judged. No confidence score can bypass it and a side is never inferred.
+explicit, levels must be on the correct side, and the nearest target - the
+exact level sent to the engine as `take_profit` - must pay at least 1.5x the
+risk. Judging TP2 while sending only TP1 would let a single-target order exit
+below 1.5R, so the gate never accepts that. No confidence score can bypass it
+and a side is never inferred.
 
 `passes_market(gate, market)` is the second stage once real market data is
 available: the symbol must exist, have enough volume, and price must be near
@@ -44,8 +44,8 @@ class GateResult:
     entry_min: Optional[Decimal] = None
     entry_max: Optional[Decimal] = None
     stop: Optional[Decimal] = None
-    take_profit: Optional[Decimal] = None  # nearest stated target (sent to engine)
-    reward_target: Optional[Decimal] = None  # TP2 / only target used for reward/risk
+    take_profit: Optional[Decimal] = None  # nearest target (sent to engine and judged)
+    reward_target: Optional[Decimal] = None  # same as take_profit; kept for callers/logging
     targets: List[Decimal] = field(default_factory=list)
     risk_reward: Optional[Decimal] = None
     checks: List[str] = field(default_factory=list)
@@ -97,8 +97,6 @@ def tradeable(parsed: ParsedSignal) -> GateResult:
     if any(t <= 0 for t in parsed.targets):
         return _fail("target_invalid", checks)
     targets = list(parsed.targets)
-    take_profit = targets[0]
-    reward_target = targets[1] if len(targets) > 1 else targets[0]
     checks.append("targets")
 
     # 5. Levels on the correct side.
@@ -117,9 +115,15 @@ def tradeable(parsed: ParsedSignal) -> GateResult:
             return _fail("target_wrong_side", checks)
     checks.append("levels_correct_side")
 
-    # 6. Reward/risk judged on TP2 (or the only target), using the least
-    # favourable zone edge. The nearest target is still what the single-target
-    # engine order receives as take_profit.
+    # Nearest target first. That exact level is what the single-target engine
+    # order receives and what the reward/risk gate judges, so a farther TP2 can
+    # never make a sub-1.5R TP1 pass.
+    targets.sort(key=lambda t: abs(t - entry_limit))
+    take_profit = targets[0]
+    reward_target = take_profit
+
+    # 6. Reward/risk judged on the target actually sent, using the least
+    # favourable zone edge.
     risk = abs(entry_limit - stop)
     reward = abs(reward_target - entry_limit)
     if risk <= 0:

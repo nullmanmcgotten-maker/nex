@@ -311,6 +311,8 @@ function propose(signal, candles, settings = {}) {
     maxLoss: round(maxLoss, 4),
     costR: round(costR, 4),
     roundTripCostPct: round(roundTripPct * 100, 4),
+    feeRate,
+    slippageRate: slipRate,
     minNotional,
     warnings,
     context: {
@@ -459,6 +461,8 @@ function replanFromContext(plan, p, settings, trail) {
       maxLoss: round(qty * (R + costPerUnit), 4),
       costR: round(costR, 4),
       roundTripCostPct: round((feeRate + slipRate) * 200, 4),
+      feeRate,
+      slippageRate: slipRate,
       minNotional: Number(cfg.minNotional) || 0,
       warnings,
     },

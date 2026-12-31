@@ -12,8 +12,10 @@ function grade(rMultiples) {
   return { grade: g, n, mean, lowerBound };
 }
 
-/** Grade of one source and setup, from recorded outcomes. */
+/** Grade of one source and setup, from filled recorded outcomes (unfilled limits are not trades). */
 function gradeOf(outcomes, source, setup) {
-  return grade(outcomes.filter((o) => o.source === source && o.setup === setup).map((o) => o.r));
+  return grade(outcomes
+    .filter((o) => o.source === source && o.setup === setup && o.exit !== 'unfilled' && o.filled !== false)
+    .map((o) => o.r));
 }
 module.exports = { grade, gradeOf };

@@ -102,20 +102,29 @@ class GateTests(unittest.TestCase):
         bad = t("BTC/USDT LONG Entry: 100 Stop: 105 TP1: 130")
         self.assertEqual(passes_market(bad, good), (False, "stop_wrong_side"))
 
-    def test_reward_risk_is_judged_on_tp2_or_only_target(self):
-        # TP1 is only 1.0R, but TP2 is 1.6R: the call passes and TP1 stays take_profit.
+    def test_reward_risk_is_judged_on_the_target_actually_sent(self):
+        # TP1 is only 1.0R even though TP2 is 1.6R: reject because a single-target
+        # engine order would be sent at TP1.
         g = t("BTC/USDT LONG Entry: 100 Stop: 90 TP1: 110 TP2: 116")
-        self.assertTrue(g.ok, g.reason)
+        self.assertFalse(g.ok)
+        self.assertEqual(g.reason, "reward_to_risk_below_min")
         self.assertEqual(g.take_profit, Decimal("110"))
-        self.assertEqual(g.reward_target, Decimal("116"))
-        self.assertEqual(g.risk_reward, Decimal("1.6"))
+        self.assertEqual(g.risk_reward, Decimal("1"))
 
-        # TP1 is 2.0R but TP2 is only 1.2R: judged on TP2 it is rejected.
-        g2 = t("BTC/USDT LONG Entry: 100 Stop: 90 TP1: 120 TP2: 112")
-        self.assertFalse(g2.ok)
-        self.assertEqual(g2.reason, "reward_to_risk_below_min")
-        self.assertEqual(g2.reward_target, Decimal("112"))
-        self.assertEqual(g2.take_profit, Decimal("120"))
+        # Both targets pass; the nearest target is sent and judged.
+        g2 = t("BTC/USDT LONG Entry: 100 Stop: 90 TP1: 116 TP2: 125")
+        self.assertTrue(g2.ok, g2.reason)
+        self.assertEqual(g2.take_profit, Decimal("116"))
+        self.assertEqual(g2.reward_target, Decimal("116"))
+        self.assertEqual(g2.risk_reward, Decimal("1.6"))
+        self.assertEqual(g2.targets, [Decimal("116"), Decimal("125")])
+
+        # Unordered labels still send/judge the nearest target (112 is only 1.2R).
+        g2b = t("BTC/USDT LONG Entry: 100 Stop: 90 TP1: 120 TP2: 112")
+        self.assertFalse(g2b.ok)
+        self.assertEqual(g2b.reason, "reward_to_risk_below_min")
+        self.assertEqual(g2b.take_profit, Decimal("112"))
+        self.assertEqual(g2b.risk_reward, Decimal("1.2"))
 
         # A single stated target is judged on its own.
         g3 = t("BTC/USDT LONG Entry: 100 Stop: 90 TP: 115")
@@ -123,12 +132,15 @@ class GateTests(unittest.TestCase):
         self.assertEqual(g3.reward_target, Decimal("115"))
         self.assertEqual(g3.risk_reward, Decimal("1.5"))
 
-        # Short side uses TP2 too.
-        gs = t("BTC/USDT SHORT Entry: 100 Stop: 110 TP1: 90 TP2: 82")
+        # Short side sends/judges its nearest target too.
+        gs_bad = t("BTC/USDT SHORT Entry: 100 Stop: 110 TP1: 95 TP2: 82")
+        self.assertFalse(gs_bad.ok)
+        self.assertEqual(gs_bad.reason, "reward_to_risk_below_min")
+        gs = t("BTC/USDT SHORT Entry: 100 Stop: 110 TP1: 85 TP2: 82")
         self.assertTrue(gs.ok, gs.reason)
-        self.assertEqual(gs.take_profit, Decimal("90"))
-        self.assertEqual(gs.reward_target, Decimal("82"))
-        self.assertEqual(gs.risk_reward, Decimal("1.8"))
+        self.assertEqual(gs.take_profit, Decimal("85"))
+        self.assertEqual(gs.reward_target, Decimal("85"))
+        self.assertEqual(gs.risk_reward, Decimal("1.5"))
 
     def test_rejected_result_carries_debug_fields(self):
         g = t("BTC/USDT LONG Entry: 100 Stop: 90 TP1: 105")
