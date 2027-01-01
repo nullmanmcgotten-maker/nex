@@ -59,7 +59,7 @@ function formatPlanCard(plan) {
   } else {
     lines.push('⚠ Engine sizing not checked yet — planner estimate only.');
   }
-  lines.push(`Planner estimate: Qty ${fmt(plan.qty, 8)} · Value ${fmt(plan.positionValue, 2)} · Leverage ${fmt(plan.leverage, 2)}x · Margin ${fmt(plan.margin, 2)}`);
+  lines.push(`Planner estimate: Qty ${fmt(plan.qty, 8)} · Value ${fmt(plan.positionValue, 2)} · Leverage ${fmt(plan.leverage, 2)}x · ${plan.marginMode === 'cross' ? 'Cross' : 'Isolated'} margin ${fmt(plan.margin, 2)}`);
   lines.push(`Balance: ${fmt(plan.balance, 2)} · Est. liq: ${fmt(plan.estimatedLiquidation)}`);
   lines.push(`<b>Lost if stop hit: ${fmt(pv && pv.ok && pv.risk_usd != null ? pv.risk_usd : plan.moneyLostIfStop, 2)}</b> (risk ${fmt(pv && pv.ok && pv.risk_pct != null ? pv.risk_pct : plan.riskPct, 2)}% · costs ${fmt(plan.costR, 3)}R)`);
   if (plan.submittedQty != null) lines.push(`Engine submitted qty: <b>${fmt(plan.submittedQty, 8)}</b>`);

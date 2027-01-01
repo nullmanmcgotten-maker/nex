@@ -247,6 +247,23 @@ function createEngineRoutes({ client } = {}) {
         return send(res, 200, out || { halted: true });
       }
 
+      if (p === '/api/engine/close') {
+        if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+        const body = await readBody(req);
+        const symbol = typeof body.symbol === 'string' && body.symbol.trim() ? body.symbol.trim().slice(0, 32) : null;
+        const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 200) : 'manual close in dashboard';
+        const out = await client.close(symbol, reason);
+        return send(res, 200, out || { ok: true });
+      }
+
+      if (p === '/api/engine/resume') {
+        if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+        const body = await readBody(req);
+        const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 200) : 'owner resumed';
+        const out = await client.resume(reason);
+        return send(res, 200, out || { halted: false });
+      }
+
       if (p === '/api/engine/modes') {
         if (m === 'GET') {
           const out = await client.getModes();

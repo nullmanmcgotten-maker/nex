@@ -46,16 +46,16 @@ pub struct AccountState {
 fn rd(v: &str) -> Decimal {
     Decimal::from_str_exact(v).unwrap()
 }
-fn r_risk_pct() -> Decimal { rd("0.25") }
-fn r_max_position() -> Decimal { rd("100") }
+fn r_risk_pct() -> Decimal { rd("1") }
+fn r_max_position() -> Decimal { rd("50") }
 fn r_max_open() -> usize { 1 }
-fn r_max_same() -> usize { 2 }
-fn r_max_exposure() -> Decimal { rd("300") }
-fn r_daily_loss() -> Decimal { rd("2") }
+fn r_max_same() -> usize { 1 }
+fn r_max_exposure() -> Decimal { rd("50") }
+fn r_daily_loss() -> Decimal { rd("3") }
 fn r_drawdown() -> Decimal { rd("6") }
 fn r_spread() -> Decimal { rd("0.10") }
 fn r_move() -> Decimal { rd("1.0") }
-fn r_leverage() -> Decimal { rd("2") }
+fn r_leverage() -> Decimal { rd("3") }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RiskConfig {
@@ -437,20 +437,24 @@ mod tests {
     }
 
     #[test]
-    fn safe_defaults_are_quarter_percent_one_open_two_percent_daily_loss() {
+    fn operator_testnet_defaults_are_one_percent_50_usd_3x_and_one_open() {
         let cfg = RiskConfig::default();
-        assert_eq!(cfg.risk_pct, d("0.25"));
+        assert_eq!(cfg.risk_pct, d("1"));
+        assert_eq!(cfg.max_position_usd, d("50"));
+        assert_eq!(cfg.max_leverage, d("3"));
         assert_eq!(cfg.max_open, 1);
-        assert_eq!(cfg.max_daily_loss_pct, d("2"));
+        assert_eq!(cfg.max_same_direction, 1);
+        assert_eq!(cfg.max_total_exposure_usd, d("50"));
+        assert_eq!(cfg.max_daily_loss_pct, d("3"));
     }
 
     #[test]
     fn default_max_position_caps_result() {
-        let cfg = RiskConfig::default(); // max_position_usd 100 => cap at 1.0 unit
+        let cfg = RiskConfig::default(); // $50 notional cap => 0.5 unit at $100
         let res = check(&long_signal(), &account(), &cfg).unwrap();
-        assert_eq!(res.qty, d("1"));
-        assert_eq!(res.notional_usd, d("100"));
-        assert_eq!(res.risk_usd, d("2"));
+        assert_eq!(res.qty, d("0.5"));
+        assert_eq!(res.notional_usd, d("50"));
+        assert_eq!(res.risk_usd, d("1"));
     }
 
     #[test]
@@ -461,6 +465,7 @@ mod tests {
         cfg.risk_pct = d("0.3"); // 3 USDT / 2 = 1.5 -> floor to 1.5 at 0.1 step
         cfg.max_position_usd = d("1000");
         cfg.max_leverage = d("10");
+        cfg.max_total_exposure_usd = d("10000");
         let res = check(&long_signal(), &a, &cfg).unwrap();
         assert_eq!(res.qty, d("1.5"));
         a.symbol.step_size = d("0.25"); // 1.5 is exactly 6 steps
@@ -477,18 +482,19 @@ mod tests {
     #[test]
     fn below_min_qty_is_rejected() {
         let mut a = account();
-        a.symbol.min_qty = d("2.6"); // risk size is 1.25 with the safe default risk %
+        a.symbol.min_qty = d("6"); // risk size is 5 units with 1% risk and a $2 stop
         let mut cfg = RiskConfig::default();
         cfg.max_position_usd = d("1000");
         cfg.max_leverage = d("10");
+        cfg.max_total_exposure_usd = d("10000");
         assert_eq!(check(&long_signal(), &a, &cfg), Err(RejectReason::SizeBelowMinimum));
     }
 
     #[test]
     fn below_min_notional_is_rejected() {
         let mut a = account();
-        a.equity = d("10"); // risk budget 0.05 => 0.025 units => notional 2.5
-        a.symbol.min_notional = d("5");
+        a.equity = d("10"); // risk budget 0.10 => 0.05 units => notional 5; cap allows 5
+        a.symbol.min_notional = d("6");
         let cfg = RiskConfig::default();
         assert_eq!(check(&long_signal(), &a, &cfg), Err(RejectReason::SizeBelowMinimum));
     }
@@ -561,9 +567,9 @@ mod tests {
     fn rule4_daily_loss_and_drawdown() {
         let cfg = RiskConfig::default();
         let mut a = account();
-        a.daily_pnl_pct = d("-2"); // max 2 => breach at -2
+        a.daily_pnl_pct = d("-3"); // max 3 => breach at -3
         assert_eq!(check(&long_signal(), &a, &cfg), Err(RejectReason::DailyLossLimit));
-        a.daily_pnl_pct = d("-1.99");
+        a.daily_pnl_pct = d("-2.99");
         a.drawdown_pct = d("6");
         assert_eq!(check(&long_signal(), &a, &cfg), Err(RejectReason::DrawdownLimit));
         a.drawdown_pct = d("5.99");
@@ -580,9 +586,9 @@ mod tests {
         a.open_same_direction = cfg.max_same_direction;
         assert_eq!(check(&long_signal(), &a, &cfg), Err(RejectReason::MaxSameDirection));
         a.open_same_direction = 0;
-        a.total_exposure_usd = d("250"); // + 100 notional > 300 cap
+        a.total_exposure_usd = d("1"); // + 50 notional > 50 cap
         assert_eq!(check(&long_signal(), &a, &cfg), Err(RejectReason::MaxTotalExposure));
-        a.total_exposure_usd = d("200"); // exactly 300 => allowed
+        a.total_exposure_usd = d("0"); // exactly 50 => allowed
         assert!(check(&long_signal(), &a, &cfg).is_ok());
     }
 
@@ -652,9 +658,9 @@ mod tests {
     #[test]
     fn small_mode_scales_risk_and_position_caps() {
         let cfg = RiskConfig::default().small(d("0.25"));
-        assert_eq!(cfg.risk_pct, d("0.0625"));
-        assert_eq!(cfg.max_position_usd, d("25"));
-        assert_eq!(cfg.max_total_exposure_usd, d("75"));
+        assert_eq!(cfg.risk_pct, d("0.25"));
+        assert_eq!(cfg.max_position_usd, d("12.5"));
+        assert_eq!(cfg.max_total_exposure_usd, d("12.5"));
     }
 
     #[test]

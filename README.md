@@ -62,6 +62,11 @@ The path for every signal is:
 | `auto_small` | Risk gate runs and the entry is sent automatically, with tighter risk/position/exposure caps (`auto_small_factor`, default `0.25`). |
 | `auto` | Risk gate runs and the entry is sent automatically at normal caps. |
 
+The engine's testnet defaults are 1% risk, $50 max position, 3x leverage,
+3% daily loss, one open position, isolated margin, and built-in funding /
+open-interest / liquidity checks on scanner plans (`AUTOTRADE=cards` or
+`auto`; off by default).
+
 4. **For `auto_small` / `auto` (and approved `approve_each`)** the engine:
    writes `SENDING` to SQLite first, calls `venue.place_entry()` in the
    Binance/OANDA adapter, records the fill or `UNKNOWN`, then places the
@@ -135,6 +140,11 @@ cd .. && ./engine/target/release/nexus-engine        # 127.0.0.1:8787
 # 2. Node dashboard (proxies /api/engine/*, bridges Lab + NEXUS TA)
 PORT=3123 node server.js                              # http://localhost:3123
 
+# 2b. Optional four-agent Telegram mode (suppresses built-in card/alert senders)
+NEXUS_FOUR_AGENTS=1 AUTOTRADE=cards PORT=3123 node server.js
+# In another terminal, configure agentsplan/agents/.env (see .env.example)
+cd agentsplan/agents && npm start
+
 # 3. Optional Python Telegram signal-bot
 cd signal-bot
 python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
@@ -158,6 +168,8 @@ are in [engine/README.md](engine/README.md). Telegram reader details are in
 | `src/engineBridge.js`, `lab/` | Strategy Lab paper engine + signal bridge to the engine |
 | `src/signalEngine/` | Legacy read-only signals feed, NEXUS TA scanner, outcome resolver |
 | `signal-bot/` | Python Telegram reader/parser/gate/poster |
+| `agentsplan/agents/` | Four Telegram agents (Signal Man, Executor, Supervisor, Arbitrage Man) + shared-record clients |
+| `agentsplan/NEXUS_AUTOTRADE_HANDOFF.md` | Four-agent setup, handoff notes and testnet drill checklist |
 | `SETUP.md` | Full local setup, data sources, credentials, tests |
 
 ## Tests
@@ -166,8 +178,11 @@ are in [engine/README.md](engine/README.md). Telegram reader details are in
 # Rust engine (unit/regression tests)
 cd engine && cargo test
 
-# Node dashboard/server (includes engine client + routes)
+# Node dashboard/server (includes engine client + routes, shared record store/routes)
 npm test
+
+# Four Telegram agents
+cd agentsplan/agents && npm test && cd ../..
 
 # Python signal-bot (stdlib only)
 python3 -m unittest discover -s signal-bot -p 'test_*.py'

@@ -21,11 +21,28 @@ const { createPerpSignalSource } = require('./src/perpSignals');
 const { createPlanStore } = require('./src/planStore');
 const { createPlanRoutes } = require('./src/planRoutes');
 const { createTelegramApprovals } = require('./src/telegramApprovals');
+const { createAutoTrader } = require('./src/autoTrader');
+const { createUniverseSync } = require('./src/marketUniverse');
+const { createLiquidationTracker } = require('./src/liquidationTracker');
+const { createMarketContext } = require('./src/marketContext');
+const { loadPlannerRiskSettings } = require('./src/engineRisk');
 const { createSessionStore } = require('./src/sessionStore');
 const { createSessionRoutes } = require('./src/sessionRoutes');
 const { createReminderStore } = require('./src/reminderStore');
 const { createReminderRoutes } = require('./src/reminderRoutes');
+const { createAgentRecordStore } = require('./src/agentRecordStore');
+const { createAgentRoutes } = require('./src/agentRoutes');
 const research = createResearch({ dataDir: path.join(__dirname, 'data') });
+// Four-agent Telegram ownership: Agent 1 posts signals, Agent 2 posts cards and
+// polls owner callbacks. When enabled, the built-in senders stay quiet so the
+// group never receives duplicate cards/alerts. Start the agents process (or
+// run it alongside) with the per-bot TG_* tokens.
+const FOUR_AGENTS = process.env.NEXUS_FOUR_AGENTS === '1' || process.env.NEXUS_AGENT_TELEGRAM === '1';
+const agentStore = createAgentRecordStore({
+  dataDir: path.join(__dirname, 'data', 'agents'),
+  log: (level, msg, meta) => console.log(`[agents] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+const agentRoutes = createAgentRoutes({ store: agentStore });
 // The Rust engine owns order execution (engine/, 127.0.0.1:8787). Node only
 // proxies status/signals/approvals/kill/modes to it; the shared secret stays
 // server-side. If NEXUS_ENGINE_URL is misconfigured we keep the rest of
@@ -53,13 +70,16 @@ const getPriceForSession = async (symbol) => (await binancePublic.price(symbol))
 // Phase 1: unified server-side signal hub. Phase 5 sessions subscribe below. All sources publish here and the
 // hub fans out to in-app, browser push and Telegram with per-source toggles.
 let sessions = null;
+let autoTrader = null;
 const hub = createSignalHub({
   dataDir: path.join(__dirname, 'data', 'hub'),
   log: (level, msg, meta) => console.log(`[hub] ${msg}`, meta ? JSON.stringify(meta) : ''),
   onPublish: (record) => {
+    if (autoTrader) autoTrader.onRecord(record);
     if (sessions) return sessions.onRecord(record).catch(() => {});
   },
   notify: async (record, text) => {
+    if (FOUR_AGENTS) return false; // Agent 1/2 own the group posts
     const token = research.vault.get('telegram.botToken', 'TELEGRAM_BOT_TOKEN');
     const chat = research.vault.get('telegram.chatId', 'TELEGRAM_CHAT_ID');
     if (!token || !chat) return false;
@@ -69,6 +89,12 @@ const hub = createSignalHub({
 });
 const hubRoutes = createHubRoutes({ hub, rejectsFile: path.join(__dirname, 'signal-bot', 'rejects.jsonl') });
 const binancePublic = createBinancePublic();
+const autoTradeMode = process.env.AUTOTRADE || 'off';
+const engineConfigPath = process.env.NEXUS_ENGINE_CONFIG || path.join(__dirname, 'data', 'engine', 'config.json');
+const plannerRiskSettings = loadPlannerRiskSettings(engineConfigPath);
+const liquidationTracker = createLiquidationTracker({
+  log: (level, msg) => console.log(`[liquidations] ${msg}`),
+});
 const scanner = createScanner({
   dataDir: path.join(__dirname, 'data', 'scanner'),
   hub,
@@ -188,8 +214,9 @@ const plans = createPlanStore({
   dataDir: path.join(__dirname, 'data', 'plans'),
   engine: engineClient,
   priceProvider: async (symbol) => (await binancePublic.price(symbol)).price,
-  notify: async (text, opts) => research.sendTelegram(text, { reply_markup: opts && opts.reply_markup }),
-  editTelegram: async (messageId, text, opts) => research.editTelegram(messageId, text, { reply_markup: opts && opts.reply_markup }),
+  defaultSettings: plannerRiskSettings,
+  notify: FOUR_AGENTS ? null : async (text, opts) => research.sendTelegram(text, { reply_markup: opts && opts.reply_markup }),
+  editTelegram: FOUR_AGENTS ? null : async (messageId, text, opts) => research.editTelegram(messageId, text, { reply_markup: opts && opts.reply_markup }),
   log: (level, msg, meta) => console.log(`[plans] ${msg}`, meta ? JSON.stringify(meta) : ''),
 });
 const planRoutes = createPlanRoutes({
@@ -211,6 +238,70 @@ const telegramApprovals = createTelegramApprovals({
     research.vault.get('telegram.chatId', 'TELEGRAM_CHAT_ID'),
   ],
   log: (level, msg, meta) => console.log(`[approvals] ${msg}`, meta ? JSON.stringify(meta) : ''),
+});
+// Scanner/pattern signals -> plan cards or auto approval. AUTOTRADE = off | cards | auto.
+// The engine's own mode still decides whether an approval can send an order.
+const marketContext = createMarketContext({
+  binance: binancePublic,
+  liquidations: liquidationTracker,
+});
+function recordAutoDecision(record, result) {
+  // Scanner/pattern signals are filtered by autoTrader (volume/liquidity/funding/OI).
+  // Record the skip in the shared four-agent store on behalf of Agent 1 so every
+  // signal is visible as sent or skipped with a reason; plan cards are linked by
+  // Agent 2 itself once autoTrader has persisted the plan.
+  try {
+    if (!record || record.type !== 'signal') return;
+    if (!['signal-scanner', 'pattern-scanner'].includes(record.source)) return;
+    if (!record.id || !record.symbol || !['long', 'short'].includes(record.side)) return;
+    if (!result) return;
+    let reason = null;
+    if (result.action === 'skipped') reason = result.reason || 'skipped by market filters';
+    else if (result.action === 'off') reason = 'AUTOTRADE is off (qualifying scanner cards disabled)';
+    else if (result.action === 'ignored') {
+      if (record.missed) reason = 'missed candle';
+      else if (record.type !== 'signal') return;
+      else if (!['long', 'short'].includes(record.side)) reason = 'no direction';
+      else return;
+    }
+    if (!reason) return;
+    const id = String(record.id);
+    const existing = agentStore.get(id);
+    const rec = {
+      id, kind: 'signal', state: 'SKIPPED', type: 'signal',
+      symbol: record.symbol, side: record.side, source: record.source,
+      sourceLabel: record.sourceLabel || '', setup: record.setup || record.source,
+      timeframe: record.timeframe || '', price: record.price,
+      entry: record.entry, stop: record.stop, targets: record.targets,
+      reasons: record.reasons || [], createdAt: record.createdAt, expiresAt: record.expiresAt,
+      grade: record.grade, volumeJump: record.volumeJump, volumeLastUsd: record.volumeLastUsd,
+      reason,
+    };
+    if (!existing) {
+      const made = agentStore.create('agent1', rec);
+      if (made && made.ok && made.duplicate && made.record && made.record.state === 'NEW') {
+        agentStore.advance('agent1', id, 'SKIPPED', { reason });
+      }
+    } else if (existing.state === 'NEW') {
+      agentStore.advance('agent1', id, 'SKIPPED', { reason });
+    }
+  } catch (e) {
+    console.log('[autotrade] agent decision callback failed', e && e.message);
+  }
+}
+autoTrader = createAutoTrader({
+  plans,
+  binance: binancePublic,
+  marketContext,
+  tradeGuard: (at) => reminders.tradeGuard(at),
+  mode: autoTradeMode,
+  onDecision: FOUR_AGENTS ? recordAutoDecision : null,
+  log: (...a) => console.log('[autotrade]', ...a),
+});
+const syncUniverse = createUniverseSync({
+  scanner,
+  binance: binancePublic,
+  log: (...a) => console.log('[universe]', ...a),
 });
 // Phase 5: timed sessions (server-side timer/limits; browser closed).
 sessions = createSessionStore({
@@ -234,10 +325,18 @@ const reminderRoutes = createReminderRoutes({
   log: (level, msg, meta) => console.log(`[reminders] ${msg}`, meta ? JSON.stringify(meta) : ''),
 });
 let reminderSyncTimer = null;
+let universeTimer = null;
 if (process.env.NEXUS_DISABLE_BACKGROUND !== '1') {
   scanner.start();
+  if (autoTradeMode !== 'off') {
+    liquidationTracker.start();
+    const runUniverse = () => syncUniverse().catch((e) => console.log('[universe] failed', e.message));
+    runUniverse();
+    universeTimer = setInterval(runUniverse, 15 * 60_000);
+    if (universeTimer.unref) universeTimer.unref();
+  }
   perpSignalSource.start(60_000);
-  telegramApprovals.start();
+  if (!FOUR_AGENTS) telegramApprovals.start();
   sessions.startScheduler(5000);
   reminders.startScheduler(15_000);
   syncReminderEvents().catch(() => {});
@@ -686,6 +785,7 @@ const server = http.createServer((req, res) => {
     if (p === '/api/plans' || p.startsWith('/api/plans/') || p.startsWith('/api/approve/') || p.startsWith('/api/reject/')) return planRoutes.handle(req, res, p); // loopback-only; see src/planRoutes.js
     if (p === '/api/sessions' || p.startsWith('/api/sessions/')) return sessionRoutes.handle(req, res, p); // loopback-only; see src/sessionRoutes.js
     if (p === '/api/reminders' || p.startsWith('/api/reminders/')) return reminderRoutes.handle(req, res, p); // loopback-only; see src/reminderRoutes.js
+    if (p === '/api/agents' || p.startsWith('/api/agents/')) return agentRoutes.handle(req, res, p); // loopback-only; see src/agentRoutes.js
 
     const user = auth.attachUser(req); // null if not logged in / session expired
 
@@ -727,6 +827,8 @@ process.on('unhandledRejection', (err) => {
 function shutdown() {
   try {
     scanner.stop(); perpSignalSource.stop(); telegramApprovals.stop();
+    liquidationTracker.stop();
+    if (universeTimer) clearInterval(universeTimer);
     if (lab && typeof lab.stopScheduler === 'function') lab.stopScheduler();
     if (sessions) sessions.stopScheduler();
     reminders.stopScheduler();

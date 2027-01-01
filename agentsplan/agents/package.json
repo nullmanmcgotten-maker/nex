@@ -1,1 +1,7 @@
-{ "name": "nexus-agents", "private": true, "type": "commonjs", "scripts": { "test": "node --test test/*.test.js" } }
+{
+  "name": "nexus-agents",
+  "private": true,
+  "type": "commonjs",
+  "scripts": { "test": "node --test test/*.test.js", "start": "node run.js" },
+  "engines": { "node": ">=20" }
+}

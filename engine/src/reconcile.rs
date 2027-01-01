@@ -30,6 +30,22 @@ pub struct KillReport {
     pub errors: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct CloseReport {
+    pub ok: bool,
+    pub symbol: Option<String>,
+    pub reason: String,
+    pub closed: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResumeReport {
+    pub halted: bool,
+    pub reason: String,
+    pub kill_file_removed: bool,
+}
+
 impl Engine {
     /// One reconciliation pass. Safe to call at startup and on a timer while trading continues.
     pub async fn reconcile_once(&self) -> Result<ReconcileReport, EngineError> {
@@ -985,6 +1001,89 @@ impl Engine {
         Ok(())
     }
 
+    /// Operator manual close of open position(s), optionally for one symbol.
+    /// Does not halt the engine. Each open trade is transitioned to CLOSED only
+    /// after the venue confirms the close; failures are returned for retry.
+    pub async fn close_positions(&self, symbol: Option<&str>, reason: &str) -> Result<CloseReport, EngineError> {
+        let wanted = symbol.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty());
+        let open = self.ledger.by_status(&[
+            TradeStatus::Filled,
+            TradeStatus::Protected,
+            TradeStatus::Tp1Done,
+            TradeStatus::Tp2Done,
+        ])?;
+        let mut symbols: BTreeSet<String> = BTreeSet::new();
+        for t in &open {
+            if wanted.as_deref().map(|w| w == t.symbol).unwrap_or(true) {
+                symbols.insert(t.symbol.clone());
+            }
+        }
+        let mut report = CloseReport {
+            ok: true,
+            symbol: wanted.clone(),
+            reason: reason.to_string(),
+            closed: Vec::new(),
+            errors: Vec::new(),
+        };
+        if symbols.is_empty() {
+            report.ok = false;
+            report.errors.push(match &wanted {
+                Some(s) => format!("no open position for {s}"),
+                None => "no open positions".into(),
+            });
+            return Ok(report);
+        }
+        for sym in &symbols {
+            let before = report.closed.len();
+            let mut tmp = ReconcileReport::default();
+            self.close_open_symbol(sym, &format!("manual close ({reason})"), &mut tmp).await?;
+            report.errors.extend(tmp.errors);
+            if tmp.closed > 0 {
+                let open_after = self.ledger.by_status(&[
+                    TradeStatus::Filled,
+                    TradeStatus::Protected,
+                    TradeStatus::Tp1Done,
+                    TradeStatus::Tp2Done,
+                ])?;
+                for t in open.iter().filter(|t| &t.symbol == sym) {
+                    if !open_after.iter().any(|x| x.id == t.id) {
+                        report.closed.push(t.id.clone());
+                    }
+                }
+                let _ = before;
+            }
+        }
+        report.ok = report.errors.is_empty() && !report.closed.is_empty();
+        Ok(report)
+    }
+
+    /// Owner-only resume after a kill/halt. Refuses while any position is still open.
+    pub async fn resume(&self, reason: &str) -> Result<ResumeReport, EngineError> {
+        let open = self.ledger.by_status(&[
+            TradeStatus::Filled,
+            TradeStatus::Protected,
+            TradeStatus::Tp1Done,
+            TradeStatus::Tp2Done,
+        ])?;
+        if !open.is_empty() {
+            let list: Vec<String> = open.iter().map(|t| format!("{}:{}", t.symbol, t.id)).collect();
+            return Err(EngineError::Conflict(format!(
+                "cannot resume while positions are open ({}); close them first",
+                list.join(", ")
+            )));
+        }
+        let mut removed = false;
+        if std::path::Path::new(&self.config.kill_file).exists() {
+            std::fs::remove_file(&self.config.kill_file)
+                .map_err(|e| EngineError::Internal(format!("could not remove KILL file: {e}")))?;
+            removed = true;
+        }
+        self.ledger.meta_set("halted", "0")?;
+        self.halted.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = reason;
+        Ok(ResumeReport { halted: false, reason: reason.into(), kill_file_removed: removed })
+    }
+
     /// Cancel, close and halt. Writes the KILL file so a restart stays halted.
     pub async fn kill(&self, reason: &str) -> Result<KillReport, EngineError> {
         use std::sync::atomic::Ordering;
@@ -1587,9 +1686,9 @@ mod tests {
         let out = e.submit_signal(tiered_sig("t-split", "2", "1.5")).await.unwrap();
         assert_eq!(out.status, TradeStatus::Protected);
         let t = e.ledger.get("t-split").unwrap().unwrap();
-        assert_eq!(t.exit.tp1_qty, Some(dec("0.4")));
-        assert_eq!(t.exit.tp2_qty, Some(dec("0.3")));
-        assert_eq!(t.exit.runner_qty, Some(dec("0.3")));
+        assert_eq!(t.exit.tp1_qty, Some(dec("0.2")));
+        assert_eq!(t.exit.tp2_qty, Some(dec("0.15")));
+        assert_eq!(t.exit.runner_qty, Some(dec("0.15")));
         // Stop exists before any TP order was sent.
         let ids: Vec<String> = v.protective_orders().iter().map(|o| o.client_id.clone()).collect();
         assert_eq!(ids, vec![t.stop_client_id(), t.tp1_client_id(), t.tp2_client_id()]);
@@ -1616,7 +1715,7 @@ mod tests {
         let (e, v) = engine();
         e.submit_signal(tiered_sig("o2", "2", "1.5")).await.unwrap();
         let t = e.ledger.get("o2").unwrap().unwrap();
-        let after_tp1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
+        let after_tp1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.2"), dec("102")).await;
         assert_eq!(after_tp1.status, TradeStatus::Tp1Done);
         // 0.05% fee + 0.05% slippage per side => 0.2% round trip => BE = 100.2
         assert_eq!(after_tp1.stop, dec("100.2"));
@@ -1628,9 +1727,9 @@ mod tests {
         // New stop order carries the remaining quantity and fee-aware break-even trigger.
         let po = v.protective_orders().into_iter().find(|o| o.client_id == new_stop_cid).unwrap();
         assert_eq!(po.kind, crate::venue::ProtectiveKind::StopMarket);
-        assert_eq!(po.qty, dec("0.6"));
+        assert_eq!(po.qty, dec("0.3"));
         assert_eq!(po.trigger, dec("100.2"));
-        let after = fill_and_reconcile(&e, &v, &new_stop_cid, dec("0.6"), dec("100.2")).await;
+        let after = fill_and_reconcile(&e, &v, &new_stop_cid, dec("0.3"), dec("100.2")).await;
         assert_eq!(after.status, TradeStatus::Closed);
         assert_eq!(r_multiple(&after), dec("0.46"));
     }
@@ -1641,16 +1740,16 @@ mod tests {
         // distance = 2 * 2 = 4 => trail 104 - 4 = 100, but fee-aware break-even is 100.2
         e.submit_signal(tiered_sig("o3", "2", "2")).await.unwrap();
         let t = e.ledger.get("o3").unwrap().unwrap();
-        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
+        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.2"), dec("102")).await;
         assert_eq!(a1.status, TradeStatus::Tp1Done);
-        let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("104")).await;
+        let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.15"), dec("104")).await;
         assert_eq!(a2.status, TradeStatus::Tp2Done);
         assert_eq!(a2.stop, dec("100.2"));
         let stop_cid = a2.stop_client_id();
         assert!(stop_cid.starts_with(&format!("{}-s", t.client_id_base)));
         let po = v.protective_orders().into_iter().find(|o| o.client_id == stop_cid).unwrap();
-        assert_eq!(po.qty, dec("0.3"));
-        let after = fill_and_reconcile(&e, &v, &stop_cid, dec("0.3"), dec("100.2")).await;
+        assert_eq!(po.qty, dec("0.15"));
+        let after = fill_and_reconcile(&e, &v, &stop_cid, dec("0.15"), dec("100.2")).await;
         assert_eq!(after.status, TradeStatus::Closed);
         assert_eq!(r_multiple(&after), dec("1.03"));
     }
@@ -1661,8 +1760,8 @@ mod tests {
             let (e, v) = engine();
             e.submit_signal(tiered_sig(id, "2", "2")).await.unwrap();
             let t = e.ledger.get(id).unwrap().unwrap();
-            let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
-            let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("104")).await;
+            let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.2"), dec("102")).await;
+            let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.15"), dec("104")).await;
             let stop_cid = a2.stop_client_id();
             let after = fill_and_reconcile(&e, &v, &stop_cid, dec("0.3"), dec(px)).await;
             assert_eq!(after.status, TradeStatus::Closed, "{id}");
@@ -1675,7 +1774,7 @@ mod tests {
         let (e, v) = engine();
         e.submit_signal(tiered_sig("t-restart", "2", "1.5")).await.unwrap();
         let t = e.ledger.get("t-restart").unwrap().unwrap();
-        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
+        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.2"), dec("102")).await;
         assert_eq!(a1.status, TradeStatus::Tp1Done);
         let stop_cid = a1.stop_client_id();
         let calls_before = v.protective_orders().len();
@@ -1707,8 +1806,8 @@ mod tests {
         let (e, v) = engine();
         e.submit_signal(tiered_sig("t-trail", "2", "1.5")).await.unwrap();
         let t = e.ledger.get("t-trail").unwrap().unwrap();
-        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.4"), dec("102")).await;
-        let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.3"), dec("104")).await;
+        let a1 = fill_and_reconcile(&e, &v, &t.tp1_client_id(), dec("0.2"), dec("102")).await;
+        let a2 = fill_and_reconcile(&e, &v, &a1.tp2_client_id(), dec("0.15"), dec("104")).await;
         assert_eq!(a2.status, TradeStatus::Tp2Done);
         assert_eq!(a2.stop, dec("101")); // 104 - 3
         v.set_rules(|r| r.last_price = dec("108"));
@@ -1752,6 +1851,60 @@ mod tests {
         let moved = e.ledger.get("t-short").unwrap().unwrap();
         assert_eq!(moved.stop, dec("95")); // 92 + 3
         assert_eq!(moved.exit.low_watermark, Some(dec("92")));
+    }
+
+    #[tokio::test]
+    async fn close_positions_closes_open_position_without_halting() {
+        let (e, v) = engine();
+        let out = e.submit_signal(sig("manual-close-1")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Protected);
+        assert_eq!(e.ledger.get("manual-close-1").unwrap().unwrap().status, TradeStatus::Protected);
+        // Unknown symbol fails cleanly and does not close anything.
+        let missing = e.close_positions(Some("ETHUSDT"), "owner close").await.unwrap();
+        assert!(!missing.ok);
+        assert!(missing.errors.iter().any(|x| x.contains("no open position")));
+        assert!(v.closed().is_empty());
+        // Closing the open symbol succeeds, closes the ledger trade, and does not halt.
+        let rep = e.close_positions(Some("btcusdt"), "owner /close").await.unwrap();
+        assert!(rep.ok, "{:?}", rep.errors);
+        assert_eq!(rep.closed, vec!["manual-close-1".to_string()]);
+        assert!(rep.errors.is_empty());
+        assert_eq!(e.ledger.get("manual-close-1").unwrap().unwrap().status, TradeStatus::Closed);
+        assert_eq!(v.closed(), vec!["BTCUSDT".to_string()]);
+        assert!(!e.is_halted());
+        // No open positions left: a second close is a clean no-op report.
+        let again = e.close_positions(None, "again").await.unwrap();
+        assert!(!again.ok);
+        assert!(again.errors.iter().any(|x| x.contains("no open positions")));
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_open_positions_then_clears_halt_and_kill_file() {
+        let (e, v) = engine();
+        let out = e.submit_signal(sig("manual-resume-1")).await.unwrap();
+        assert_eq!(out.status, TradeStatus::Protected);
+        // Simulate a persisted kill/halt while a position is still open.
+        std::fs::write(&e.config.kill_file, "KILL: test\n").unwrap();
+        e.ledger.meta_set("halted", "1").unwrap();
+        e.halted.store(true, Ordering::SeqCst);
+        let err = e.resume("owner /resume").await.unwrap_err();
+        match err {
+            EngineError::Conflict(msg) => assert!(msg.contains("cannot resume while positions are open"), "{msg}"),
+            other => panic!("expected conflict, got {other:?}"),
+        }
+        assert!(e.is_halted());
+        assert!(std::path::Path::new(&e.config.kill_file).exists());
+        assert_eq!(e.ledger.get("manual-resume-1").unwrap().unwrap().status, TradeStatus::Protected);
+        // Close the position, then resume succeeds.
+        let closed = e.close_positions(None, "owner /close").await.unwrap();
+        assert!(closed.ok, "{:?}", closed.errors);
+        let rep = e.resume("owner /resume").await.unwrap();
+        assert!(!rep.halted);
+        assert!(rep.kill_file_removed);
+        assert!(!e.is_halted());
+        assert!(!std::path::Path::new(&e.config.kill_file).exists());
+        assert_eq!(e.ledger.meta_get("halted").unwrap().as_deref(), Some("0"));
+        assert_eq!(v.positions().len(), 0);
     }
 
     #[test]

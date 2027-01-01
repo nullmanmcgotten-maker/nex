@@ -116,6 +116,17 @@ function createBinancePublic(opts = {}) {
     return Array.isArray(j) ? j : [];
   }
 
+  const OI_PERIODS = new Set(['5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d']);
+  async function openInterestHist(symbol, period = '5m', limit = 2) {
+    const sym = String(symbol || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{1,24}USDT$/.test(sym)) throw new Error('Invalid symbol');
+    const per = OI_PERIODS.has(String(period)) ? String(period) : '5m';
+    const n = Math.max(1, Math.min(500, Number(limit) || 2));
+    const url = `https://fapi.binance.com/futures/data/openInterestHist?symbol=${encodeURIComponent(sym)}&period=${encodeURIComponent(per)}&limit=${n}`;
+    const j = await throttled(url);
+    return Array.isArray(j) ? j : [];
+  }
+
   async function price(rawSymbol) {
     const symbol = String(rawSymbol || '').trim().toUpperCase();
     if (!/^[A-Z0-9]{4,24}$/.test(symbol)) throw new Error('Invalid symbol');
@@ -130,7 +141,7 @@ function createBinancePublic(opts = {}) {
     return Array.isArray(j) ? j : [];
   }
 
-  return { normalizeSymbol, loadExchangeInfo, search, validateSymbol, klines, price, premiumIndex, tickers24h, _throttled: throttled };
+  return { normalizeSymbol, loadExchangeInfo, search, validateSymbol, klines, price, premiumIndex, openInterestHist, tickers24h, _throttled: throttled };
 }
 
 module.exports = { createBinancePublic, normalizeSymbol, FAPI };

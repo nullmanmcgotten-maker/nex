@@ -31,6 +31,8 @@ pub fn router(engine: Arc<Engine>, secret: String, manual_secret: String) -> Rou
         .route("/approve/{id}", post(approve))
         .route("/status", get(status))
         .route("/kill", post(kill))
+        .route("/close", post(close))
+        .route("/resume", post(resume))
         .route("/modes", get(get_modes).post(set_mode))
         .with_state(state)
 }
@@ -163,6 +165,17 @@ struct KillBody {
     reason: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CloseBody {
+    symbol: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResumeBody {
+    reason: Option<String>,
+}
+
 async fn kill(State(state): State<ApiState>, headers: HeaderMap, body: Option<Json<KillBody>>) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
@@ -172,6 +185,32 @@ async fn kill(State(state): State<ApiState>, headers: HeaderMap, body: Option<Js
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "kill switch pressed".into());
     match state.engine.kill(&reason).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn close(State(state): State<ApiState>, headers: HeaderMap, body: Option<Json<CloseBody>>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let b = body.map(|b| b.0).unwrap_or(CloseBody { symbol: None, reason: None });
+    let reason = b.reason.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "manual close".into());
+    match state.engine.close_positions(b.symbol.as_deref(), &reason).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn resume(State(state): State<ApiState>, headers: HeaderMap, body: Option<Json<ResumeBody>>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let reason = body
+        .and_then(|b| b.0.reason)
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| "owner resumed".into());
+    match state.engine.resume(&reason).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(e) => err_response(e),
     }

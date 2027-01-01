@@ -131,7 +131,7 @@ mod tests {
         assert_eq!(cfg.risk.max_daily_loss_pct, d("3"));
         assert_eq!(cfg.risk.max_leverage, d("2"));
         // unspecified limits take safe defaults
-        assert_eq!(cfg.risk.max_same_direction, 2);
+        assert_eq!(cfg.risk.max_same_direction, 1);
         assert_eq!(cfg.modes.get("telegram:*"), Some(&Mode::Shadow));
         assert_eq!(cfg.modes.get("strategy:ema_cross@v1"), Some(&Mode::Paper));
         assert_eq!(cfg.addr, "127.0.0.1:8787");
@@ -143,10 +143,11 @@ mod tests {
     fn default_config_is_loopback_only_with_safe_risk_and_cost_defaults() {
         let cfg = EngineConfig::default();
         assert!(cfg.addr.starts_with("127.0.0.1:"));
-        assert_eq!(cfg.risk.max_leverage, d("2"));
-        assert_eq!(cfg.risk.risk_pct, d("0.25"));
+        assert_eq!(cfg.risk.max_leverage, d("3"));
+        assert_eq!(cfg.risk.risk_pct, d("1"));
+        assert_eq!(cfg.risk.max_position_usd, d("50"));
         assert_eq!(cfg.risk.max_open, 1);
-        assert_eq!(cfg.risk.max_daily_loss_pct, d("2"));
+        assert_eq!(cfg.risk.max_daily_loss_pct, d("3"));
         assert_eq!(cfg.fee_rate, d("0.0005"));
         assert_eq!(cfg.slippage_rate, d("0.0005"));
     }

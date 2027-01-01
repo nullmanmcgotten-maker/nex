@@ -114,6 +114,23 @@ test('endpoint helpers build the right method, path, and body', async () => {
   assert.deepEqual(seen[6].body, { source: 'telegram:*', mode: 'shadow', reason: 'operator' });
 });
 
+test('close and resume helpers post symbol/reason and are authorized with the engine secret', async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : undefined, secret: init.headers['X-Nexus-Secret'] });
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, closed: [] }) };
+  };
+  const c = createEngineClient({ env: { NEXUS_ENGINE_SECRET: 'eng' }, baseUrl: 'http://127.0.0.1:8787', fetchImpl });
+  await c.close('BTCUSDT', 'owner /close');
+  await c.close(null, null);
+  await c.resume('owner /resume');
+  await c.resume(null);
+  assert.deepEqual(seen[0], { url: 'http://127.0.0.1:8787/close', method: 'POST', body: { symbol: 'BTCUSDT', reason: 'owner /close' }, secret: 'eng' });
+  assert.deepEqual(seen[1], { url: 'http://127.0.0.1:8787/close', method: 'POST', body: {}, secret: 'eng' });
+  assert.deepEqual(seen[2], { url: 'http://127.0.0.1:8787/resume', method: 'POST', body: { reason: 'owner /resume' }, secret: 'eng' });
+  assert.deepEqual(seen[3], { url: 'http://127.0.0.1:8787/resume', method: 'POST', body: {}, secret: 'eng' });
+});
+
 test('manual orders use the separate manual key from env or vault, never the engine key', async () => {
   const dir = vaultDir('eng-vault', 'man-vault');
   const seen = [];

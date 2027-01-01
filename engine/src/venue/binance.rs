@@ -479,6 +479,38 @@ impl BinanceVenue {
         self.remember_symbol(&order.client_id, &order.symbol);
         Ok(())
     }
+
+    /// Isolated margin and the configured leverage are part of the risk policy.
+    /// Refuse the entry if either cannot be established; Binance error -4046
+    /// ("No need to change margin type") means the symbol is already isolated.
+    async fn configure_isolated_leverage(&self, symbol: &str) -> Result<(), VenueError> {
+        match self
+            .request("POST", "/fapi/v1/marginType", vec![("symbol".into(), symbol.to_string()), ("marginType".into(), "ISOLATED".into())], true)
+            .await
+        {
+            Ok(_) => {}
+            Err(VenueError::Rejected(m))
+                if m.contains("-4046") || m.to_lowercase().contains("no need to change margin type") => {}
+            Err(e) => {
+                return Err(VenueError::Rejected(format!(
+                    "could not set ISOLATED margin on {symbol}: {e}"
+                )));
+            }
+        }
+        self.request(
+            "POST",
+            "/fapi/v1/leverage",
+            vec![("symbol".into(), symbol.to_string()), ("leverage".into(), self.leverage.to_string())],
+            true,
+        )
+        .await
+        .map_err(|e| VenueError::Rejected(format!(
+            "could not set leverage {}x on {symbol}: {e}",
+            self.leverage
+        )))?;
+        Ok(())
+    }
+
 }
 
 /// Deterministic exit client ids use suffixes `-s`, `-s1`, ..., `-p1`, `-p2`, `-t`.
@@ -573,13 +605,7 @@ impl Venue for BinanceVenue {
 
     async fn place_entry(&self, order: &Order) -> Result<Fill, VenueError> {
         let info = self.symbol_info(&order.symbol).await?;
-        // Best-effort leverage/margin setup before the entry.
-        let _ = self
-            .request("POST", "/fapi/v1/leverage", vec![("symbol".into(), order.symbol.clone()), ("leverage".into(), self.leverage.to_string())], true)
-            .await;
-        let _ = self
-            .request("POST", "/fapi/v1/marginType", vec![("symbol".into(), order.symbol.clone()), ("marginType".into(), "ISOLATED".into())], true)
-            .await;
+        self.configure_isolated_leverage(&order.symbol).await?;
         let params = entry_order_params(order, info.tick_size).map_err(VenueError::Rejected)?;
         let resp = self.request("POST", "/fapi/v1/order", params, true).await?;
         // Prefer the placement response; if it has no executed qty, look up by client id.
@@ -978,6 +1004,48 @@ mod tests {
         let err = v.place_protection(&pos).await.unwrap_err();
         assert!(err.is_ambiguous(), "lookup failure must be retried, got {err:?}");
         assert!(err.to_string().contains("lookup failed"));
+    }
+
+    async fn margin_already_isolated() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"code": -4046, "msg": "No need to change margin type."})),
+        )
+    }
+
+    async fn margin_cannot_change() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"code": -4047, "msg": "Margin type cannot be changed if there exists position."})),
+        )
+    }
+
+    async fn leverage_three(
+        axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
+    ) -> impl axum::response::IntoResponse {
+        assert_eq!(params.get("leverage").map(String::as_str), Some("3"));
+        (axum::http::StatusCode::OK, axum::Json(serde_json::json!({"leverage": "3", "maxNotionalValue": "50"})))
+    }
+
+    #[tokio::test]
+    async fn entry_setup_accepts_already_isolated_and_sets_configured_leverage() {
+        let app = axum::Router::new()
+            .route("/fapi/v1/marginType", axum::routing::post(margin_already_isolated))
+            .route("/fapi/v1/leverage", axum::routing::post(leverage_three));
+        let mut v = mock_venue(&mock_binance(app).await);
+        v.leverage = 3;
+        v.configure_isolated_leverage("BTCUSDT").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn entry_setup_refuses_when_isolated_margin_cannot_be_set() {
+        let app = axum::Router::new()
+            .route("/fapi/v1/marginType", axum::routing::post(margin_cannot_change));
+        let mut v = mock_venue(&mock_binance(app).await);
+        v.leverage = 3;
+        let err = v.configure_isolated_leverage("BTCUSDT").await.unwrap_err();
+        assert!(err.to_string().contains("ISOLATED"), "{err}");
+        assert!(err.to_string().contains("-4047"), "{err}");
     }
 
     #[tokio::test]

@@ -1163,13 +1163,13 @@ mod tests {
         assert_eq!(out.status, TradeStatus::Protected);
         let t = e.ledger.get("s-happy").unwrap().unwrap();
         assert_eq!(audit_statuses(&e, "s-happy"), vec!["RECEIVED", "APPROVED", "SENDING", "FILLED", "PROTECTED"]);
-        assert_eq!(t.qty, dec("1")); // $5 risk / $2 stop distance = 2.5, capped at $100 notional = 1.0
-        assert_eq!(t.filled_qty, Some(dec("1")));
+        assert_eq!(t.qty, dec("0.5")); // $10 risk / $2 stop = 5 units, capped at $50 notional = 0.5
+        assert_eq!(t.filled_qty, Some(dec("0.5")));
         assert!(t.order_sent_at.is_some() && t.fill_at.is_some());
         assert_eq!(v.entry_orders().len(), 1);
         assert_eq!(v.entry_orders()[0].client_id, t.entry_client_id());
         let prot = &v.protections()[0];
-        assert_eq!(prot.qty, dec("1"));
+        assert_eq!(prot.qty, dec("0.5"));
         assert_eq!(prot.stop, dec("98"));
         assert_eq!(prot.take_profit, Some(dec("106")));
         assert_eq!(prot.client_id_base, t.client_id_base);
@@ -1191,14 +1191,14 @@ mod tests {
         e.config.risk.max_leverage = dec("10");
         e.config.risk.max_total_exposure_usd = dec("5000");
         v.set_entry_mode(EntryMode::Partial(dec("0.4")));
-        // 0.25% of 1000 equity = 2.5 USDT risk / 2 stop => 1.25 units requested; 40% fills = 0.5
+        // 1% of 1000 equity = 10 USDT risk / 2 stop => 5 units requested; 40% fills = 2.0
         let out = e.submit_signal(signal("s-partial", "manual")).await.unwrap();
         assert_eq!(out.status, TradeStatus::Protected);
         let t = e.ledger.get("s-partial").unwrap().unwrap();
-        assert_eq!(t.qty, dec("1.25"));
-        assert_eq!(t.filled_qty, Some(dec("0.5")));
-        assert_eq!(v.protections()[0].qty, dec("0.5"));
-        assert_eq!(v.positions()[0].qty, dec("0.5"));
+        assert_eq!(t.qty, dec("5"));
+        assert_eq!(t.filled_qty, Some(dec("2")));
+        assert_eq!(v.protections()[0].qty, dec("2"));
+        assert_eq!(v.positions()[0].qty, dec("2"));
     }
 
     #[tokio::test]
@@ -1390,6 +1390,8 @@ mod tests {
     async fn approve_each_waits_for_operator_and_rechecks_risk() {
         let (mut e, v) = engine();
         e.config.risk.max_open = 3;
+        e.config.risk.max_same_direction = 3;
+        e.config.risk.max_total_exposure_usd = dec("5000");
         e.ledger.mode_set("telegram:-100", Mode::ApproveEach, "test", now_ms()).unwrap();
         let mut s = signal("s-approve", "telegram:-100");
         s.expires_at = now_ms() + 60_000;
@@ -1463,8 +1465,8 @@ mod tests {
         let out2 = e2.submit_signal(signal("s-small", "strategy:b")).await.unwrap();
         assert_eq!(out2.status, TradeStatus::Protected);
         let q_small = e2.ledger.get("s-small").unwrap().unwrap().qty;
-        assert_eq!(q_auto, dec("1"));
-        assert_eq!(q_small, dec("0.25")); // max position scaled to $25 => 0.25 units
+        assert_eq!(q_auto, dec("0.5"));
+        assert_eq!(q_small, dec("0.125")); // max position scaled to $12.5 => 0.125 units
     }
 
     #[tokio::test]
@@ -1618,11 +1620,11 @@ mod tests {
         assert!(out.ok, "{:?}", out);
         assert_eq!(out.mode, Mode::Auto);
         assert!(out.will_send);
-        assert_eq!(out.qty, Some(dec("1")));
-        assert_eq!(out.notional_usd, Some(dec("100")));
-        assert_eq!(out.risk_usd, Some(dec("2")));
-        assert_eq!(out.risk_pct, Some(dec("0.2")));
-        assert_eq!(out.leverage, Some(dec("0.1")));
+        assert_eq!(out.qty, Some(dec("0.5")));
+        assert_eq!(out.notional_usd, Some(dec("50")));
+        assert_eq!(out.risk_usd, Some(dec("1")));
+        assert_eq!(out.risk_pct, Some(dec("0.1")));
+        assert_eq!(out.leverage, Some(dec("0.05")));
         assert!(e.ledger.get("s-prev").unwrap().is_none(), "preview must not write a ledger row");
         assert!(v.entry_orders().is_empty(), "preview must not send an order");
 

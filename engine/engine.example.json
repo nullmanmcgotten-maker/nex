@@ -1,26 +1,32 @@
 {
   "venue": "binance-perp",
   "mode": "testnet",
-  "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+  ],
   "timeframe": "5m",
   "strategy": "",
   "risk": {
-    "riskPct": "0.25",
-    "maxPositionUsd": "100",
+    "riskPct": "1",
+    "maxPositionUsd": "50",
     "maxOpen": 1,
-    "maxSameDirection": 2,
-    "maxTotalExposureUsd": "300",
-    "maxDailyLossPct": "2",
+    "maxSameDirection": 1,
+    "maxTotalExposureUsd": "50",
+    "maxDailyLossPct": "3",
     "maxDrawdownPct": "6",
     "maxSpreadPct": "0.10",
     "maxPriceMovePct": "1.0",
-    "maxLeverage": "2"
+    "maxLeverage": "3"
   },
   "modes": {
     "telegram:*": "shadow",
     "strategy:*": "paper",
     "nexus-ta": "shadow",
-    "manual": "auto"
+    "manual": "auto",
+    "signal-scanner": "approve_each",
+    "pattern-scanner": "approve_each"
   },
   "auto_small_factor": "0.25",
   "feeRate": "0.0005",

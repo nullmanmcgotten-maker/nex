@@ -12,8 +12,8 @@ const TA = require('./indicators');
 
 const DEFAULTS = {
   equity: 1000,
-  riskPct: 0.25,
-  leverage: 2,
+  riskPct: 1,
+  leverage: 3,
   feeRate: 0.0005,       // per side (taker)
   slippageRate: 0.0005,  // per side estimate
   maxCostR: 0.2,
@@ -28,7 +28,7 @@ const DEFAULTS = {
   trailMode: 'atr',      // atr | pct | swing
   trailAtrMult: 1.5,
   split: [40, 30, 30],
-  maxPositionUsd: null,  // optional cap
+  maxPositionUsd: 50,   // operator testnet cap ($25-$50 positions); null disables
   stepSize: null,
   qtyPrecision: null,
   expirySeconds: null,   // default 60 for scalps (<=5m), 300 otherwise
@@ -302,6 +302,7 @@ function propose(signal, candles, settings = {}) {
     qty,
     positionValue: round(positionValue, 4),
     leverage,
+    marginMode: 'isolated',
     margin: round(margin, 4),
     estimatedLiquidation: round(estLiq, priceDp),
     balance: round(equity, 2),
@@ -356,7 +357,7 @@ function replanFromContext(plan, p, settings, trail) {
   if (side === 'long' && !(stop < entryPrice)) return fail('stop_wrong_side', 'LONG stop must be below entry');
   if (side === 'short' && !(stop > entryPrice)) return fail('stop_wrong_side', 'SHORT stop must be above entry');
   if (!(R > 0)) return fail('zero_risk', 'stop distance must be greater than zero');
-  const leverage = n(p.leverage != null ? p.leverage : plan.leverage);
+  const leverage = n(p.leverage != null ? p.leverage : (settings.leverage != null ? settings.leverage : plan.leverage));
   if (!(leverage >= 1)) return fail('bad_leverage', 'leverage must be at least 1');
   const liq = side === 'long' ? entryPrice * (1 - 1 / leverage) : entryPrice * (1 + 1 / leverage);
   if ((side === 'long' && stop <= liq) || (side === 'short' && stop >= liq)) return fail('stop_beyond_liquidation', 'stop is beyond the estimated liquidation price');
@@ -452,6 +453,7 @@ function replanFromContext(plan, p, settings, trail) {
       qty,
       positionValue: round(positionValue, 4),
       leverage,
+      marginMode: plan.marginMode || 'isolated',
       margin: round(positionValue / leverage, 4),
       estimatedLiquidation: round(liq, 8),
       balance: round(equity, 2),

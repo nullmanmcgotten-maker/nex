@@ -1,6 +1,7 @@
 'use strict';
-// Read-only cross-venue price monitor feeding Agent 4. Arbitrage decisions stay
-// shadow-only; records are never directional trade signals.
+// Read-only cross-venue (Binance spot vs USDT-perp) price monitor feeding
+// Agent 4. Arbitrage decisions stay shadow-only; records are never directional
+// trade signals and never reach the execution engine.
 const SPOT_URL = 'https://api.binance.com/api/v3/ticker/price';
 const PERP_URL = 'https://fapi.binance.com/fapi/v1/ticker/price';
 
@@ -12,14 +13,23 @@ function priceMap(list) {
   return map;
 }
 
-async function scanArbOpportunities({ fetchImpl = fetch, symbols = null, now = Date.now, bucketMs = 300_000, maxResults = 25, costPct = 0.4, minNetPct = 0.15 } = {}) {
+async function fetchPriceMaps({ fetchImpl = fetch, symbols = null } = {}) {
   const get = async (url) => {
     const res = await fetchImpl(url, { signal: AbortSignal.timeout(15_000) });
     if (!res.ok) throw new Error(`price feed HTTP ${res.status}`);
     return res.json();
   };
   const [spotRaw, perpRaw] = await Promise.all([get(SPOT_URL), get(PERP_URL)]);
-  const spot = priceMap(spotRaw), perp = priceMap(perpRaw);
+  let spot = priceMap(spotRaw), perp = priceMap(perpRaw);
+  if (Array.isArray(symbols) && symbols.length) {
+    const wanted = new Set(symbols.map(s => String(s).toUpperCase()));
+    spot = new Map([...spot].filter(([k]) => wanted.has(k)));
+    perp = new Map([...perp].filter(([k]) => wanted.has(k)));
+  }
+  return { spot, perp };
+}
+
+function findArb({ spot, perp, symbols = null, now = Date.now, bucketMs = 300_000, maxResults = 25, costPct = 0.4, minNetPct = 0.15 } = {}) {
   const wanted = Array.isArray(symbols) && symbols.length ? new Set(symbols.map(s => String(s).toUpperCase())) : null;
   const out = [];
   for (const [symbol, sp] of spot) {
@@ -35,11 +45,18 @@ async function scanArbOpportunities({ fetchImpl = fetch, symbols = null, now = D
     const buy = sp <= pp ? { venue: 'spot', price: sp } : { venue: 'perp', price: pp };
     const sell = sp <= pp ? { venue: 'perp', price: pp } : { venue: 'spot', price: sp };
     out.push({
-      id: `arb:${symbol}:${Math.floor(now() / bucketMs)}`,
-      symbol, buy, sell, grossPct, netPct,
+      id: `arb:${symbol}:${Math.floor(now / bucketMs)}`,
+      symbol, buy, sell, grossPct, netPct, costPct,
+      spotPrice: sp, perpPrice: pp,
     });
   }
   out.sort((a, b) => b.netPct - a.netPct);
   return out.slice(0, maxResults);
 }
-module.exports = { scanArbOpportunities, priceMap, SPOT_URL, PERP_URL };
+
+async function scanArbOpportunities(opts = {}) {
+  const maps = await fetchPriceMaps(opts);
+  return findArb({ ...opts, spot: maps.spot, perp: maps.perp });
+}
+
+module.exports = { scanArbOpportunities, fetchPriceMaps, findArb, priceMap, SPOT_URL, PERP_URL };

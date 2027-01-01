@@ -38,6 +38,8 @@ function makeClient(overrides = {}) {
     previewSignal: async (sig) => { calls.push(['preview', sig]); return { ok: true, mode: 'shadow', will_send: false, qty: '0.1' }; },
     approve: async (id) => { calls.push(['approve', id]); return { id, status: 'APPROVED' }; },
     kill: async (reason) => { calls.push(['kill', reason]); return { halted: true, closed: [] }; },
+    close: async (symbol, reason) => { calls.push(['close', symbol, reason]); return { ok: true, symbol, reason, closed: ['t1'], errors: [] }; },
+    resume: async (reason) => { calls.push(['resume', reason]); return { halted: false, reason, kill_file_removed: true }; },
     getModes: async () => { calls.push(['getModes']); return { modes: [{ source: 'manual', mode: 'auto' }] }; },
     setMode: async (source, mode, reason) => { calls.push(['setMode', source, mode, reason]); return { source, mode }; },
   };
@@ -199,4 +201,39 @@ test('approve, kill, modes, and error mapping', async () => {
   assert.equal(off.status, 503);
   const badJson = await call(routes, { url: '/api/engine/signal', method: 'POST', headers: h, body: '{not json' });
   assert.equal(badJson.status, 400);
+});
+
+
+test('POST /close and /resume forward to the engine and require the settings header', async () => {
+  const client = makeClient();
+  const routes = createEngineRoutes({ client });
+  const H = { 'x-nexus-settings': '1' };
+  let r = await call(routes, { url: '/api/engine/close', method: 'POST', body: { symbol: 'BTCUSDT', reason: 'owner /close' } });
+  assert.equal(r.status, 403);
+  r = await call(routes, { url: '/api/engine/close', method: 'POST', headers: H, body: { symbol: 'BTCUSDT', reason: 'owner /close' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.closed[0], 't1');
+  assert.deepEqual(client.calls.at(-1), ['close', 'BTCUSDT', 'owner /close']);
+  r = await call(routes, { url: '/api/engine/close', method: 'POST', headers: H, body: {} });
+  assert.equal(r.status, 200);
+  assert.deepEqual(client.calls.at(-1), ['close', null, 'manual close in dashboard']);
+  r = await call(routes, { url: '/api/engine/resume', method: 'POST', headers: H, body: { reason: 'owner /resume' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.halted, false);
+  assert.deepEqual(client.calls.at(-1), ['resume', 'owner /resume']);
+  r = await call(routes, { url: '/api/engine/close', method: 'GET' });
+  assert.equal(r.status, 405);
+  r = await call(routes, { url: '/api/engine/resume', method: 'POST', headers: H, body: {} });
+  assert.equal(r.status, 200);
+  assert.deepEqual(client.calls.at(-1), ['resume', 'owner resumed']);
+});
+
+test('POST /close and /resume surface engine conflicts as errors', async () => {
+  const conflict = createEngineRoutes({ client: makeClient({
+    resume: async () => { throw new EngineHttpError('cannot resume while positions are open', 409, { error: 'cannot resume while positions are open' }); },
+  }) });
+  const H = { 'x-nexus-settings': '1' };
+  const r = await call(conflict, { url: '/api/engine/resume', method: 'POST', headers: H, body: {} });
+  assert.equal(r.status, 409);
+  assert.match(r.json.error, /cannot resume/);
 });

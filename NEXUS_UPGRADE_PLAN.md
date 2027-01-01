@@ -223,10 +223,13 @@ Reminder { id, eventId?, repeat, offsetMinutes, time, channels, enabled, lastSen
 | Setting | Starting value (editable) |
 |---|---|
 | Split with Trail on | 40 / 30 / 30 |
-| Risk per trade | 0.25% of equity |
-| Daily loss limit | 2% of equity, then no new entries until the next day |
+| Risk per trade | 1% of equity |
+| Max position notional | $50 (target $25–$50) |
+| Daily loss limit | 3% of equity, then no new entries until the next day |
 | Open positions | 1 |
-| Leverage | 2x |
+| Leverage | 3x, isolated margin |
+| Market liquidity | 24h quote volume at least $50M; skip thin coins |
+| Market context filters | Funding rate, open-interest change and sampled liquidations alongside price; entry/stop still from price |
 
 **First session test**
 

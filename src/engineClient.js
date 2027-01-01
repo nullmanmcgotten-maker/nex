@@ -151,6 +151,13 @@ function createEngineClient(opts = {}) {
     },
     approve(id) { return request('POST', `/approve/${encodeURIComponent(String(id))}`); },
     kill(reason) { return request('POST', '/kill', reason ? { reason: String(reason) } : {}); },
+    close(symbol, reason) {
+      const body = {};
+      if (symbol) body.symbol = String(symbol);
+      if (reason) body.reason = String(reason);
+      return request('POST', '/close', body);
+    },
+    resume(reason) { return request('POST', '/resume', reason ? { reason: String(reason) } : {}); },
     getModes() { return request('GET', '/modes'); },
     setMode(source, mode, reason) {
       const body = { source: String(source), mode: String(mode) };
