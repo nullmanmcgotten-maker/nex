@@ -18,7 +18,9 @@
 | `src/marketFilters.js` | Liquidity ($50M min), funding crowding, open-interest change and liquidations filters beside price |
 | `src/liquidationTracker.js` | Rolling 24h sampler of Binance's all-market forceOrder stream; always marked `undercounted` |
 | `src/marketContext.js` | Cached 24h ticker + premiumIndex funding + openInterestHist change + liquidation snapshot |
-| `src/autoTrader.js` | 5m and 15m scanner/pattern signals with volume >=1.5x average and passing market filters become plan cards (max 6/hour); auto approves only when the engine mode is `auto`/`auto_small` |
+| `src/autoTrader.js` | 5m and 15m scanner/pattern signals with volume >=1.5x average and passing market filters become plan cards (max 6/hour); enforces mute/open-coin/opposing-signal/halt clash rules and orders simultaneous candidates by grade then volume jump |
+| `src/autoTradeBridge.js` | Gives the server-side autoTrader the shared mutes/settings, shared records, pending cards, hub race records, engine opens and halt state; records skip/block/card decisions back into the shared store |
+| `src/signalClash.js` | One clash/priority implementation shared by Agent 2 and `src/autoTrader.js` |
 | `src/engineRisk.js` | Reads `data/engine/config.json` for planner defaults, falling back to the operator testnet profile |
 | `server.js` | Wires scanner -> plan cards/auto, universe sync, liquidation sampler and planner risk defaults |
 
@@ -56,7 +58,7 @@ worse on sharp wicks.
 
 The thresholds are starting values, not proven ones. Your own coins stay on the list. After a restart, previously auto-added coins are treated as yours, so trim the list if needed.
 
-`AUTOTRADE=off` (default) does nothing. `cards` sends buttons for every qualifying signal. `auto` also approves, but only if the engine's mode for that source is `auto` or `auto_small`.
+`AUTOTRADE=off` (default) does nothing. `cards` sends buttons for every qualifying signal unless the owner has set `/auto on`, in which case it also auto-approves. `auto` always auto-approves. Either approval path still requires the engine's mode for that source to be `auto` or `auto_small` and the preview to allow sending. Clash checks fail closed if the engine status is unreachable. Muted coins, open trades/open positions, engine halt and opposing long/short signals block or skip scanner/pattern signals exactly like other signals.
 
 ## 3. Setup (testnet first)
 
@@ -68,17 +70,17 @@ The thresholds are starting values, not proven ones. Your own coins stay on the 
    ```bash
    NEXUS_FOUR_AGENTS=1 AUTOTRADE=cards PORT=3123 node server.js
    ```
-   `NEXUS_AGENT_TELEGRAM=1` is accepted as an alias. In this mode the server disables `telegramApprovals.start()`, `planStore` Telegram notify/edit, and `hub.notify`; `autoTrader` remains active. Scanner/pattern signals still pass through `src/autoTrader.js` (volume, liquidity, funding, OI, liquidation filters) and are recorded as shared records; Agent 2 only sends their cards once the plan exists.
+   `NEXUS_AGENT_TELEGRAM=1` is accepted as an alias. In this mode the server disables `telegramApprovals.start()`, `planStore` Telegram notify/edit, and `hub.notify`; `autoTrader` remains active. Scanner/pattern signals still pass through `src/autoTrader.js` (volume, liquidity, funding, OI, liquidation filters, mutes, open-coin/engine-open checks, opposing-signal block-both, engine halt) and are recorded as shared records; Agent 2 only sends their cards once the plan exists. With `AUTOTRADE=cards`, the owner's `/auto on` is enough to auto-approve scanner/pattern plans once the engine source mode is `auto_small` or `auto` — no `AUTOTRADE=auto` restart is needed. `AUTOTRADE=off` still disables the scanner path.
 6. Create four BotFather bots, one token each, one process per token. In BotFather: **Privacy Mode ON**, **Bot-to-Bot Communication Mode OFF**. Add all four bots to one private group and create the Topics **Signals**, **Trades**, **Reviews**, **Arbitrage**, **Control**. The server reads the group as a separate Telegram user account; only owner numeric user ID commands/buttons are accepted.
 7. Copy `agentsplan/agents/.env.example` to `agentsplan/agents/.env` and fill the four tokens, `TG_OWNER_ID`, the negative group `TG_CHAT_ID`, and the five topic IDs. Keep this file server-side; it is gitignored. Do not put tokens in the browser or chat.
 8. Start the agents from `agentsplan/agents`: `npm start` (or `node run.js`). The agents talk only to the local NEXUS server (`NEXUS_URL`, default `http://127.0.0.1:3000`); only the Rust engine places exchange orders.
 9. Optional AI opinions are configured in the agents env (`OPENAI_*`, `ANTHROPIC_*`, `OPENROUTER_*`). They are advisory only and never submit, approve or resize.
 10. Arbitrage is shadow-only. Tune with `AGENT_ARB_COST_PCT` / `AGENT_ARB_MIN_NET_PCT`; `/mute_arb` silences coins.
-11. When cards and testnet orders work with approve-each, switch scanner modes to `auto_small` or `auto` (via Agent 2 `/auto on` or the dashboard) and restart NEXUS with `AUTOTRADE=auto` only after testnet drills pass.
+11. When cards and testnet orders work with approve-each, use Agent 2 `/auto on` (sets scanner/pattern engine modes to `auto_small` and shared `autoApprove`) or the dashboard to switch modes. With `AUTOTRADE=cards` this already enables scanner auto-approval; `AUTOTRADE=auto` is an explicit legacy override and still works.
 
 With `maxPositionUsd=50`, `auto_small` scales the cap to $12.50. If that is under the exchange minimum, use `auto` on testnet or keep `approve_each`. A mode saved from the dashboard overrides the config file, so check **Execution Engine > Modes** if Shadow persists.
 
-`AUTOTRADE=off` (default) does nothing; `cards` sends buttons for qualifying scanner signals; `auto` also approves, but only if the engine mode for that source is `auto` or `auto_small` and the engine preview reports `will_send`.
+`AUTOTRADE=off` (default) does nothing; `cards` sends buttons for qualifying scanner signals and honors shared `/auto on`; `auto` also approves. Both auto paths require the engine mode for that source to be `auto` or `auto_small` and the engine preview to report `will_send !== false`.
 
 ## 4. The four agents (built)
 
@@ -107,10 +109,10 @@ Run these on Binance testnet with `approve_each` first, then repeat with `auto_s
 - [ ] Owner-only: a second Telegram account's `/kill`, `/auto on` and button taps are rejected; non-owner callbacks only get "Not authorized".
 - [ ] Topic routing: signals in Signals, cards/positions in Trades, reviews in Reviews, arb in Arbitrage, alerts/status in Control; no duplicate cards from built-in approvals.
 - [ ] Every hub signal appears once as `NEW` or `SKIPPED` with a reason; repeated ticks do not duplicate records/posts.
-- [ ] Scanner/pattern signals that fail $50M volume, funding, OI, liquidation or `AUTOTRADE=off` show as `SKIPPED` with reason; no order.
+- [ ] Scanner/pattern signals that fail $50M volume, funding, OI, liquidation or `AUTOTRADE=off` show as `SKIPPED` with reason; no order. A muted coin, a coin with an open trade/position, or a halted/offline engine also skips scanner/pattern signals with a reason.
 - [ ] Approve-each card: Approve submits exactly one order; double-tap reports already handled and sends no second order; Reject sends nothing; Trail toggle updates the pending plan/card.
-- [ ] Conflicts: opposing long/short on one coin blocks both with reason; signal on a coin with an open trade is skipped; high-impact event blocks a new entry.
-- [ ] `auto` gate: card only when engine preview is `approve_each`; auto-submits only when Agent 2 autoApprove AND engine mode is `auto`/`auto_small` AND `will_send !== false`.
+- [ ] Conflicts: opposing long/short on one coin blocks both with reason (including scanner/pattern signals and pending cards); signal on a coin with an open trade is skipped; simultaneous signals are ordered by grade then volume jump; high-impact event blocks a new entry.
+- [ ] `auto` gate: card only when engine preview is `approve_each`; auto-submits only when shared autoApprove (`/auto on`) or `AUTOTRADE=auto` AND engine mode is `auto`/`auto_small` AND `will_send !== false`.
 - [ ] Testnet long and short: fill -> `PROTECTED` (stop visible on exchange) -> `TP1` (stop moves to fee-aware break-even) -> `TP2` (trail starts) -> `CLOSED`, then Agent 3 `REVIEWED` with R and grade.
 - [ ] Restart the engine and agents while a trade is open between TP1 and TP2: open trade, stop and targets recover; no duplicate entry; Agent 2 continues from the correct state.
 - [ ] `/positions`, `/status`, `/close SYMBOL`, `/kill CONFIRM`, `/resume CONFIRM`: kill closes/cancels and halts; resume refuses while a position is open and clears only after close.

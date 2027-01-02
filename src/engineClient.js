@@ -164,6 +164,16 @@ function createEngineClient(opts = {}) {
       if (reason) body.reason = String(reason);
       return request('POST', '/modes', body);
     },
+    closeTrade(id, percent = 100, reason) {
+      const body = { percent: Number(percent) };
+      if (reason) body.reason = String(reason);
+      return request('POST', `/trades/${encodeURIComponent(String(id))}/close`, body);
+    },
+    moveStop(id, price, reason) {
+      const body = { price: String(price) };
+      if (reason) body.reason = String(reason);
+      return request('POST', `/trades/${encodeURIComponent(String(id))}/stop`, body);
+    },
     _request: request,
   };
 }

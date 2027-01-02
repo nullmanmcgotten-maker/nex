@@ -46,6 +46,8 @@ pub struct FakeInner {
     pub cancelled: Vec<String>,
     pub entry_delay_ms: u64,
     pub protection_symbols: HashMap<String, String>,
+    pub user_trades: Vec<VenueUserTrade>,
+    pub incomes: Vec<VenueIncome>,
 }
 
 pub struct FakeVenue {
@@ -71,6 +73,8 @@ impl FakeVenue {
             max_leverage: Decimal::from(20),
             conversion_rate: Decimal::ONE,
             note: None,
+            price_as_of_ms: None,
+            last_candle_close_ms: None,
         };
         Self {
             inner: Mutex::new(FakeInner {
@@ -98,6 +102,8 @@ impl FakeVenue {
                 cancelled: Vec::new(),
                 entry_delay_ms: 0,
                 protection_symbols: HashMap::new(),
+                user_trades: Vec::new(),
+                incomes: Vec::new(),
             }),
         }
     }
@@ -125,6 +131,12 @@ impl FakeVenue {
     }
     pub fn protective_orders(&self) -> Vec<ProtectiveOrder> {
         self.inner.lock().unwrap().protective_orders.clone()
+    }
+    pub fn set_user_trades(&self, rows: Vec<VenueUserTrade>) {
+        self.inner.lock().unwrap().user_trades = rows;
+    }
+    pub fn set_incomes(&self, rows: Vec<VenueIncome>) {
+        self.inner.lock().unwrap().incomes = rows;
     }
     pub fn set_entry_delay_ms(&self, ms: u64) {
         self.inner.lock().unwrap().entry_delay_ms = ms;
@@ -426,6 +438,35 @@ impl Venue for FakeVenue {
         Ok(())
     }
 
+        async fn close_partial(&self, symbol: &str, side: Side, qty: Decimal) -> Result<(), VenueError> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = &g.close_error {
+            return Err(VenueError::Rejected(e.clone()));
+        }
+        let Some(idx) = g.positions.iter().position(|p| p.symbol == symbol && p.side == side) else {
+            return Err(VenueError::Rejected(format!("no open position on {symbol}")));
+        };
+        let pos_qty = g.positions[idx].qty;
+        if qty <= Decimal::ZERO || qty > pos_qty {
+            return Err(VenueError::Rejected(format!("partial close qty {qty} exceeds position {pos_qty}")));
+        }
+        if qty == pos_qty {
+            g.positions.remove(idx);
+        } else {
+            g.positions[idx].qty -= qty;
+        }
+        g.closed.push(format!("{symbol}:{qty}"));
+        Ok(())
+    }
+
+async fn user_trades(&self, _symbol: &str, since_ms: i64) -> Result<Vec<VenueUserTrade>, VenueError> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.user_trades.iter().filter(|f| f.ts >= since_ms).cloned().collect())
+    }
+    async fn income(&self, _symbol: &str, since_ms: i64) -> Result<Vec<VenueIncome>, VenueError> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.incomes.iter().filter(|i| i.ts >= since_ms).cloned().collect())
+    }
     async fn close(&self, symbol: &str) -> Result<(), VenueError> {
         let mut g = self.inner.lock().unwrap();
         g.close_calls += 1;

@@ -23,6 +23,9 @@ fn default_fee_rate() -> Decimal { d("0.0005") }
 fn default_slippage_rate() -> Decimal { d("0.0005") }
 fn yes() -> bool { true }
 fn ws_tf() -> String { "1m".into() }
+fn no_candles() -> u32 { 0 }
+fn time_stop_r() -> Decimal { d("0.5") }
+fn no_bool() -> bool { false }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -68,6 +71,18 @@ pub struct EngineConfig {
     /// How long a re-sent signal id is considered a duplicate. O(1): primary key forever.
     #[serde(default = "default_interval")]
     pub unknown_grace_ms: u64,
+    /// Time stop: close a trade that has not reached `time_stop_r` after this many
+    /// candles of `timeframe`. 0 disables the time stop.
+    #[serde(default = "no_candles", alias = "timeStopCandles")]
+    pub time_stop_candles: u32,
+    #[serde(default = "time_stop_r", alias = "timeStopR", with = "crate::signal::dec_str")]
+    pub time_stop_r: Decimal,
+    /// Close an open trade on the same symbol when an opposite signal arrives.
+    #[serde(default = "no_bool", alias = "oppositeSignalExit")]
+    pub opposite_signal_exit: bool,
+    /// Run the Binance user-data `/private` stream (fills and stop triggers).
+    #[serde(default = "yes")]
+    pub user_stream_enabled: bool,
 }
 
 impl Default for EngineConfig {
@@ -91,6 +106,10 @@ impl Default for EngineConfig {
             ws_enabled: true,
             ws_interval: ws_tf(),
             unknown_grace_ms: default_interval(),
+            time_stop_candles: no_candles(),
+            time_stop_r: time_stop_r(),
+            opposite_signal_exit: no_bool(),
+            user_stream_enabled: true,
         }
     }
 }

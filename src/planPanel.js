@@ -40,6 +40,7 @@
     if (s === 'filled') return 'var(--green)';
     if (s === 'sent' || s === 'approving') return 'var(--blue, #60a5fa)';
     if (s === 'failed' || s === 'rejected' || s === 'expired') return 'var(--red)';
+    if (s === 'recorded_shadow' || s === 'recorded_paper') return 'var(--amber)'; // no exchange order
     return 'var(--muted)';
   }
 

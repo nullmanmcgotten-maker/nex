@@ -282,6 +282,33 @@ function createEngineRoutes({ client } = {}) {
         return send(res, 405, { error: 'Method not allowed' });
       }
 
+      if (p.startsWith('/api/trades/')) {
+        if (m !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+        const rest = p.slice('/api/trades/'.length);
+        const mClose = /^([^/]+)\/close$/.exec(rest);
+        const mStop = /^([^/]+)\/stop$/.exec(rest);
+        if (!mClose && !mStop) return send(res, 404, { error: 'Unknown trade action' });
+        let id;
+        try { id = decodeURIComponent((mClose || mStop)[1]); } catch (_) { return send(res, 400, { error: 'Invalid trade id' }); }
+        if (!id.trim()) return send(res, 400, { error: 'Trade id is required' });
+        const body = await readBody(req);
+        const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 200) : undefined;
+        if (mClose) {
+          const percent = body.percent == null ? 100 : Number(body.percent);
+          if (!Number.isFinite(percent) || percent <= 0 || percent > 100) return send(res, 400, { error: 'percent must be > 0 and <= 100' });
+          if (typeof client.closeTrade !== 'function') return send(res, 503, { error: 'engine client does not support trade close' });
+          const out = await client.closeTrade(id, percent, reason);
+          return send(res, 200, out || { ok: true });
+        }
+        let price;
+        if (typeof body.price === 'number' && Number.isFinite(body.price) && body.price > 0) price = String(body.price);
+        else if (typeof body.price === 'string' && /^\d+(\.\d+)?$/.test(body.price.trim()) && Number(body.price) > 0) price = body.price.trim();
+        if (!price) return send(res, 400, { error: 'price must be a positive decimal' });
+        if (typeof client.moveStop !== 'function') return send(res, 503, { error: 'engine client does not support stop moves' });
+        const out = await client.moveStop(id, price, reason);
+        return send(res, 200, out || { ok: true });
+      }
+
       return send(res, 404, { error: 'Unknown engine endpoint' });
     } catch (e) {
       if (e && Number.isFinite(e.status) && e.status >= 400 && e.status < 500 && !e.code) {

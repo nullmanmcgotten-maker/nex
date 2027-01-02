@@ -17,11 +17,22 @@ const { createHubRoutes } = require('./src/hubRoutes');
 const { createBinancePublic } = require('./src/binancePublic');
 const { createScanner } = require('./src/scanner');
 const { createScannerRoutes } = require('./src/scannerRoutes');
+const { executionBaseUrl } = require('./src/engineEnv');
+const { hotCoins } = require('./src/market/hype');
+const { createAlerts } = require('./src/alerts');
+const { createCollector } = require('./src/market/collector');
+const { createMarketStore } = require('./src/market/store');
+const { createRateLimiter } = require('./src/market/rateLimiter');
+const { stageForResult } = require('./src/autoPipeline');
+const { createAutoSettings } = require('./src/autoSettings');
+const { createDecisionLog } = require('./src/decisionLog');
+const { createMarketRoutes } = require('./src/market/routes');
 const { createPerpSignalSource } = require('./src/perpSignals');
 const { createPlanStore } = require('./src/planStore');
 const { createPlanRoutes } = require('./src/planRoutes');
 const { createTelegramApprovals } = require('./src/telegramApprovals');
 const { createAutoTrader } = require('./src/autoTrader');
+const { buildClashInput, recordAutoDecision, gradeForSignal } = require('./src/autoTradeBridge');
 const { createUniverseSync } = require('./src/marketUniverse');
 const { createLiquidationTracker } = require('./src/liquidationTracker');
 const { createMarketContext } = require('./src/marketContext');
@@ -210,10 +221,60 @@ async function autoEligibility(input) {
 
 // Phase 3: entry plans + owner-only Telegram approval buttons. Plans never
 // place orders; only an explicit approve() sends the plan id to the engine.
+const decisions = createDecisionLog(path.join(__dirname, 'data', 'decisions.jsonl'));
+const autoSettings = createAutoSettings(path.join(__dirname, 'data', 'auto.json'), autoTradeMode);
+// Coins to record: NEXUS_COLLECT=BTCUSDT,ETHUSDT (default), or "off".
+const collectList = (process.env.NEXUS_COLLECT || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT').toUpperCase().split(',').map(s => s.trim()).filter(s => /^[A-Z0-9]+USDT$/.test(s));
+const marketStore = createMarketStore(path.join(__dirname, 'data', 'market-store.db'));
+const marketLimiter = createRateLimiter({ max: 1000, windowMs: 300_000, minIntervalMs: 120 });
+const collector = createCollector({
+  file: path.join(__dirname, 'data', 'market.db'),
+  symbols: async () => collectList,
+  store: marketStore,
+  limiter: marketLimiter,
+  klineSymbols: async () => collectList,
+});
+collector.start();
+const engineConfigModes = () => {
+  try {
+    const raw = JSON.parse(fs.readFileSync(engineConfigPath, 'utf8'));
+    return raw && raw.modes && typeof raw.modes === 'object' ? raw.modes : {};
+  } catch (_) { return {}; }
+};
+const marketRoutes = createMarketRoutes({
+  binance: binancePublic, decisions, autoSettings, collector, store: marketStore,
+  maxUsd: Number(plannerRiskSettings.maxPositionUsd) || 50,
+  limits: plannerRiskSettings,
+  getEngineStatus: () => engineClient.status(),
+  getEngineDefaultModes: engineConfigModes,
+  onLevel: (saved) => {
+    try {
+      const lvl = saved && saved.level;
+      const anyPerSource = saved && saved.perSource && Object.values(saved.perSource).some(v => v && v !== 'off');
+      if (lvl !== 'off' || anyPerSource) startAutoServices();
+    } catch (_) {}
+  },
+});
+const marketMaintTimer = setInterval(async () => {
+  try {
+    await collector.collectHypeReturns(async (symbol) => {
+      const out = await binancePublic.price(symbol);
+      return out && out.price;
+    });
+  } catch (_) { /* maintenance must never crash the server */ }
+  try { marketStore.prune(); } catch (_) {}
+}, 15 * 60 * 1000);
+if (marketMaintTimer.unref) marketMaintTimer.unref();
+const execBinance = createBinancePublic({ baseUrl: executionBaseUrl(engineConfigPath) });
 const plans = createPlanStore({
+  decisions,
   dataDir: path.join(__dirname, 'data', 'plans'),
   engine: engineClient,
-  priceProvider: async (symbol) => (await binancePublic.price(symbol)).price,
+  filtersProvider: async (symbol) => {
+    const r = await execBinance.validateSymbol(symbol);
+    return r.ok ? r.info : null;
+  },
+  priceProvider: async (symbol) => (await execBinance.price(symbol)).price,
   defaultSettings: plannerRiskSettings,
   notify: FOUR_AGENTS ? null : async (text, opts) => research.sendTelegram(text, { reply_markup: opts && opts.reply_markup }),
   editTelegram: FOUR_AGENTS ? null : async (messageId, text, opts) => research.editTelegram(messageId, text, { reply_markup: opts && opts.reply_markup }),
@@ -245,45 +306,21 @@ const marketContext = createMarketContext({
   binance: binancePublic,
   liquidations: liquidationTracker,
 });
-function recordAutoDecision(record, result) {
-  // Scanner/pattern signals are filtered by autoTrader (volume/liquidity/funding/OI).
-  // Record the skip in the shared four-agent store on behalf of Agent 1 so every
-  // signal is visible as sent or skipped with a reason; plan cards are linked by
-  // Agent 2 itself once autoTrader has persisted the plan.
+function getAutoTraderClashInput() {
+  return buildClashInput({
+    store: agentStore,
+    hub,
+    plans,
+    engine: engineClient,
+    now: Date.now,
+  });
+}
+function onAutoTradeDecision(record, result) {
+  if (!FOUR_AGENTS) return;
   try {
-    if (!record || record.type !== 'signal') return;
-    if (!['signal-scanner', 'pattern-scanner'].includes(record.source)) return;
-    if (!record.id || !record.symbol || !['long', 'short'].includes(record.side)) return;
-    if (!result) return;
-    let reason = null;
-    if (result.action === 'skipped') reason = result.reason || 'skipped by market filters';
-    else if (result.action === 'off') reason = 'AUTOTRADE is off (qualifying scanner cards disabled)';
-    else if (result.action === 'ignored') {
-      if (record.missed) reason = 'missed candle';
-      else if (record.type !== 'signal') return;
-      else if (!['long', 'short'].includes(record.side)) reason = 'no direction';
-      else return;
-    }
-    if (!reason) return;
-    const id = String(record.id);
-    const existing = agentStore.get(id);
-    const rec = {
-      id, kind: 'signal', state: 'SKIPPED', type: 'signal',
-      symbol: record.symbol, side: record.side, source: record.source,
-      sourceLabel: record.sourceLabel || '', setup: record.setup || record.source,
-      timeframe: record.timeframe || '', price: record.price,
-      entry: record.entry, stop: record.stop, targets: record.targets,
-      reasons: record.reasons || [], createdAt: record.createdAt, expiresAt: record.expiresAt,
-      grade: record.grade, volumeJump: record.volumeJump, volumeLastUsd: record.volumeLastUsd,
-      reason,
-    };
-    if (!existing) {
-      const made = agentStore.create('agent1', rec);
-      if (made && made.ok && made.duplicate && made.record && made.record.state === 'NEW') {
-        agentStore.advance('agent1', id, 'SKIPPED', { reason });
-      }
-    } else if (existing.state === 'NEW') {
-      agentStore.advance('agent1', id, 'SKIPPED', { reason });
+    const out = recordAutoDecision(agentStore, record, result);
+    if (out && out.ok === false && out.code !== 'ignored') {
+      console.log('[autotrade] agent decision record failed', record && record.id, out.code || out.error);
     }
   } catch (e) {
     console.log('[autotrade] agent decision callback failed', e && e.message);
@@ -294,13 +331,28 @@ autoTrader = createAutoTrader({
   binance: binancePublic,
   marketContext,
   tradeGuard: (at) => reminders.tradeGuard(at),
-  mode: autoTradeMode,
-  onDecision: FOUR_AGENTS ? recordAutoDecision : null,
+  getSettings: () => autoSettings.get(),
+  onDecision: (record, result) => {
+    // Funnel rows are written once by onStage below; this callback only feeds
+    // the shared four-agent record store.
+    onAutoTradeDecision(record, result);
+  },
+  onStage: (record, row) => {
+    if (record && row) {
+      decisions.record({
+        signal_id: record.id, symbol: record.symbol, source: record.source,
+        stage: row.stage, result: row.result, code: row.code || null, message: row.message || null,
+      });
+    }
+  },
+  getClashInput: getAutoTraderClashInput,
+  gradeFor: (record) => gradeForSignal(agentStore, record),
   log: (...a) => console.log('[autotrade]', ...a),
 });
 const syncUniverse = createUniverseSync({
   scanner,
   binance: binancePublic,
+  extra: async () => (await hotCoins(binancePublic, { maxUsd: Number(plannerRiskSettings.maxPositionUsd) || 50 })).filter(c => c.state !== 'Overheated').map(c => c.symbol),
   log: (...a) => console.log('[universe]', ...a),
 });
 // Phase 5: timed sessions (server-side timer/limits; browser closed).
@@ -326,16 +378,20 @@ const reminderRoutes = createReminderRoutes({
 });
 let reminderSyncTimer = null;
 let universeTimer = null;
+// Starts coin sync and the liquidation tracker once, at boot or when auto is switched on.
+function startAutoServices() {
+  if (universeTimer || process.env.NEXUS_DISABLE_BACKGROUND === '1') return;
+  liquidationTracker.start();
+  const runUniverse = () => syncUniverse().catch((e) => console.log('[universe] failed', e.message));
+  runUniverse();
+  universeTimer = setInterval(runUniverse, 15 * 60_000);
+  if (universeTimer.unref) universeTimer.unref();
+}
 if (process.env.NEXUS_DISABLE_BACKGROUND !== '1') {
   scanner.start();
-  if (autoTradeMode !== 'off') {
-    liquidationTracker.start();
-    const runUniverse = () => syncUniverse().catch((e) => console.log('[universe] failed', e.message));
-    runUniverse();
-    universeTimer = setInterval(runUniverse, 15 * 60_000);
-    if (universeTimer.unref) universeTimer.unref();
-  }
+  if (autoSettings.get().level !== 'off') startAutoServices();
   perpSignalSource.start(60_000);
+  if (engineClient.isConfigured()) createAlerts({ status: () => engineClient.status(), notify: telegramNotify, log: (...a) => console.log('[alerts]', ...a) }).start();
   if (!FOUR_AGENTS) telegramApprovals.start();
   sessions.startScheduler(5000);
   reminders.startScheduler(15_000);
@@ -734,7 +790,7 @@ function handleSignalsHealthAPI(req, res) {
 // Static file server
 // Only the browser app itself is public. Everything else in the project folder (config.json with your
 // Telegram credentials, server.js, the lab/ and data/ folders, databases, session files, .env) is never served.
-const PUBLIC_FILES = new Set(['index.html', 'sw.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'favicon.ico']);
+const PUBLIC_FILES = new Set(['index.html', 'sw.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'favicon.ico', 'hot.html']);
 function publicPath(urlPath) {
   let rel;
   try { rel = decodeURIComponent(urlPath === '/' ? '/index.html' : urlPath); } catch (_) { return null; }
@@ -778,10 +834,11 @@ const server = http.createServer((req, res) => {
     if (p === '/api/billing/webhook' && req.method === 'POST') return handleWebhook(req, res);
 
     if (p.startsWith('/api/research/')) return research.handle(req, res, p);  // loopback-only; see src/research.js
+    if (p.startsWith('/api/market/') || p.startsWith('/api/auto/') || p === '/api/performance') return marketRoutes.handle(req, res, p); // loopback-only
     if (p.startsWith('/api/lab/')) return lab.handle(req, res, p);   // loopback-only; see lab/api.js
     if (p.startsWith('/api/hub/')) return hubRoutes.handle(req, res, p);       // loopback-only; see src/hubRoutes.js
     if (p.startsWith('/api/scanner/')) return scannerRoutes.handle(req, res, p); // loopback-only; see src/scannerRoutes.js
-    if (p.startsWith('/api/engine/')) return engineRoutes.handle(req, res, p);  // loopback-only; see src/engineRoutes.js
+    if (p.startsWith('/api/engine/') || p.startsWith('/api/trades/')) return engineRoutes.handle(req, res, p);  // loopback-only; see src/engineRoutes.js
     if (p === '/api/plans' || p.startsWith('/api/plans/') || p.startsWith('/api/approve/') || p.startsWith('/api/reject/')) return planRoutes.handle(req, res, p); // loopback-only; see src/planRoutes.js
     if (p === '/api/sessions' || p.startsWith('/api/sessions/')) return sessionRoutes.handle(req, res, p); // loopback-only; see src/sessionRoutes.js
     if (p === '/api/reminders' || p.startsWith('/api/reminders/')) return reminderRoutes.handle(req, res, p); // loopback-only; see src/reminderRoutes.js
@@ -827,6 +884,8 @@ process.on('unhandledRejection', (err) => {
 function shutdown() {
   try {
     scanner.stop(); perpSignalSource.stop(); telegramApprovals.stop();
+    if (collector && typeof collector.stop === 'function') collector.stop();
+    if (marketStore && typeof marketStore.close === 'function') marketStore.close();
     liquidationTracker.stop();
     if (universeTimer) clearInterval(universeTimer);
     if (lab && typeof lab.stopScheduler === 'function') lab.stopScheduler();

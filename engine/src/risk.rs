@@ -24,6 +24,10 @@ pub struct SymbolState {
     pub max_leverage: Decimal,
     /// Quote currency -> account currency conversion (1.0 for USDT-quoted perps).
     pub conversion_rate: Decimal,
+    /// Exchange timestamp of the quoted price, if known. Used for the stale-data check.
+    pub price_as_of_ms: Option<i64>,
+    /// Close time of the latest closed reference candle, if known.
+    pub last_candle_close_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -56,9 +60,32 @@ fn r_drawdown() -> Decimal { rd("6") }
 fn r_spread() -> Decimal { rd("0.10") }
 fn r_move() -> Decimal { rd("1.0") }
 fn r_leverage() -> Decimal { rd("3") }
+fn r_total_risk() -> Decimal { rd("1.5") }
+fn r_per_day() -> usize { 6 }
+fn r_loss_count() -> usize { 3 }
+fn r_loss_minutes() -> u64 { 240 }
+fn r_cooldown() -> u64 { 60 }
+fn r_stale_price_ms() -> u64 { 10_000 }
+fn r_stale_candles() -> u32 { 2 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RiskConfig {
+    #[serde(default = "r_total_risk", alias = "maxTotalRiskPct", with = "crate::signal::dec_str")]
+    pub max_total_risk_pct: Decimal,
+    #[serde(default = "r_per_day", alias = "maxTradesPerDay")]
+    pub max_trades_per_day: usize,
+    #[serde(default = "r_loss_count", alias = "lossPauseCount")]
+    pub loss_pause_count: usize,
+    #[serde(default = "r_loss_minutes", alias = "lossPauseMinutes")]
+    pub loss_pause_minutes: u64,
+    #[serde(default = "r_cooldown", alias = "cooldownMinutes")]
+    pub cooldown_minutes: u64,
+    /// Reject when the quoted price snapshot is older than this many milliseconds.
+    #[serde(default = "r_stale_price_ms", alias = "stalePriceMs")]
+    pub stale_price_ms: u64,
+    /// Reject when the latest closed 1m candle is older than this many candles.
+    #[serde(default = "r_stale_candles", alias = "maxStaleCandles")]
+    pub max_stale_candles: u32,
     #[serde(default = "r_risk_pct", alias = "riskPct", with = "crate::signal::dec_str")]
     pub risk_pct: Decimal,
     #[serde(default = "r_max_position", alias = "maxPositionUsd", with = "crate::signal::dec_str")]
@@ -93,6 +120,13 @@ impl Default for RiskConfig {
             max_drawdown_pct: r_drawdown(),
             max_spread_pct: r_spread(),
             max_price_move_pct: r_move(),
+            max_total_risk_pct: r_total_risk(),
+            max_trades_per_day: r_per_day(),
+            loss_pause_count: r_loss_count(),
+            loss_pause_minutes: r_loss_minutes(),
+            cooldown_minutes: r_cooldown(),
+            stale_price_ms: r_stale_price_ms(),
+            max_stale_candles: r_stale_candles(),
             max_leverage: r_leverage(),
         }
     }
@@ -139,8 +173,10 @@ pub enum RejectReason {
     MaxTotalExposure,
     SymbolNotTradable,
     SpreadTooWide,
+    StaleData(String),
     InsufficientEquity,
     SizeBelowMinimum,
+    PortfolioLimit(String),
     VenueError(String),
 }
 
@@ -153,8 +189,9 @@ impl RejectReason {
             RejectReason::StopOnWrongSide | RejectReason::TakeProfitOnWrongSide => 3,
             RejectReason::DailyLossLimit | RejectReason::DrawdownLimit => 4,
             RejectReason::MaxOpen | RejectReason::MaxSameDirection | RejectReason::MaxTotalExposure => 5,
-            RejectReason::SymbolNotTradable | RejectReason::SpreadTooWide => 6,
+            RejectReason::SymbolNotTradable | RejectReason::SpreadTooWide | RejectReason::StaleData(_) => 6,
             RejectReason::InsufficientEquity | RejectReason::SizeBelowMinimum => 7,
+            RejectReason::PortfolioLimit(_) => 5,
             RejectReason::VenueError(_) => 6,
         }
     }
@@ -174,8 +211,10 @@ impl RejectReason {
             RejectReason::MaxTotalExposure => "max_total_exposure",
             RejectReason::SymbolNotTradable => "symbol_not_tradable",
             RejectReason::SpreadTooWide => "spread_too_wide",
+            RejectReason::StaleData(_) => "stale_data",
             RejectReason::InsufficientEquity => "insufficient_equity",
             RejectReason::SizeBelowMinimum => "size_below_minimum",
+            RejectReason::PortfolioLimit(_) => "portfolio_limit",
             RejectReason::VenueError(_) => "venue_error",
         }
     }
@@ -195,8 +234,10 @@ impl RejectReason {
             RejectReason::MaxTotalExposure => "total exposure cap would be exceeded".into(),
             RejectReason::SymbolNotTradable => "symbol is not tradable".into(),
             RejectReason::SpreadTooWide => "spread is too wide".into(),
+            RejectReason::StaleData(m) => format!("stale market data: {m}"),
             RejectReason::InsufficientEquity => "equity must be positive".into(),
             RejectReason::SizeBelowMinimum => "position size is below the venue minimum".into(),
+            RejectReason::PortfolioLimit(m) => format!("portfolio limit: {m}"),
             RejectReason::VenueError(m) => format!("venue unavailable: {m}"),
         }
     }
@@ -341,6 +382,29 @@ pub fn check(signal: &Signal, account: &AccountState, cfg: &RiskConfig) -> Resul
     if account.symbol.spread_pct > cfg.max_spread_pct {
         return Err(RejectReason::SpreadTooWide);
     }
+    if cfg.stale_price_ms > 0 {
+        if let Some(as_of) = account.symbol.price_as_of_ms {
+            if account.now_ms.saturating_sub(as_of) > cfg.stale_price_ms as i64 {
+                return Err(RejectReason::StaleData(format!(
+                    "price is {} ms old (limit {} ms)",
+                    account.now_ms.saturating_sub(as_of),
+                    cfg.stale_price_ms
+                )));
+            }
+        }
+    }
+    if cfg.max_stale_candles > 0 {
+        if let Some(last_close) = account.symbol.last_candle_close_ms {
+            let limit = cfg.max_stale_candles as i64 * 60_000;
+            if account.now_ms.saturating_sub(last_close) > limit {
+                return Err(RejectReason::StaleData(format!(
+                    "last closed 1m candle ended {} ms ago (limit {} ms)",
+                    account.now_ms.saturating_sub(last_close),
+                    limit
+                )));
+            }
+        }
+    }
 
     // 7. size above venue minimum
     let sym = &account.symbol;
@@ -371,6 +435,8 @@ mod tests {
             min_notional: d("5"),
             max_leverage: d("20"),
             conversion_rate: Decimal::ONE,
+            price_as_of_ms: None,
+            last_candle_close_ms: None,
         }
     }
 
@@ -668,5 +734,28 @@ mod tests {
         assert_eq!(floor_to_step(d("2.567"), d("0.01")), d("2.56"));
         assert_eq!(round_to_step(d("100.126"), d("0.01")), d("100.13"));
         assert_eq!(floor_to_step(d("5"), d("1")), d("5"));
+    }
+
+    #[test]
+    fn rule6_stale_price_and_candle_are_rejected() {
+        let cfg = RiskConfig::default();
+        let mut a = account(); // now_ms = 1_000_000
+        a.symbol.price_as_of_ms = Some(a.now_ms - 10_001);
+        assert!(matches!(check(&long_signal(), &a, &cfg), Err(RejectReason::StaleData(_))));
+        a.symbol.price_as_of_ms = Some(a.now_ms - 10_000);
+        assert!(check(&long_signal(), &a, &cfg).is_ok());
+        a.symbol.price_as_of_ms = None;
+        // Last closed 1m candle ended 121s ago -> stale (limit 2 * 60s).
+        a.symbol.last_candle_close_ms = Some(a.now_ms - 120_001);
+        assert!(matches!(check(&long_signal(), &a, &cfg), Err(RejectReason::StaleData(_))));
+        a.symbol.last_candle_close_ms = Some(a.now_ms - 120_000);
+        assert!(check(&long_signal(), &a, &cfg).is_ok());
+        // Limits of 0 disable the checks.
+        let mut off = cfg.clone();
+        off.stale_price_ms = 0;
+        off.max_stale_candles = 0;
+        a.symbol.price_as_of_ms = Some(0);
+        a.symbol.last_candle_close_ms = Some(0);
+        assert!(check(&long_signal(), &a, &off).is_ok());
     }
 }

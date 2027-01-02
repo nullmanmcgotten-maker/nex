@@ -129,6 +129,10 @@ function initEnvWorkspace() {
     if (activeTab === 'macro' && typeof renderMacroDashboard === 'function') renderMacroDashboard();
     if (activeTab === 'lab' && typeof labOnShow === 'function') labOnShow();
     if (activeTab === 'tradesignals') { if (typeof window.renderEnginePanel === 'function') window.renderEnginePanel(); if (typeof window.renderPlanPanel === 'function') window.renderPlanPanel(); if (typeof window.renderSessionPanel === 'function') window.renderSessionPanel(); }
+    if (TRADING_TABS.has(activeTab)) {
+      if (typeof window.refreshTradingHeader === 'function') Promise.resolve(window.refreshTradingHeader()).catch(() => {});
+      if (typeof window.renderTradingScreen === 'function') window.renderTradingScreen(activeTab);
+    }
     // 3. Kick the live feeds for the newly selected environment
     if (env === 'forex') {
       if (typeof fetchLiveForex === 'function') fetchLiveForex();
@@ -236,6 +240,10 @@ function initTabs() {
       if (btn.dataset.tab==='scanner') { if (typeof window.renderScannerPanel === 'function') window.renderScannerPanel(); if (typeof window.loadHubSignals === 'function') window.loadHubSignals({ initial: true }); }
       if (btn.dataset.tab==='alpha')        renderAlphaFeedsTab();
       if (btn.dataset.tab==='lab' && window.labOnShow) labOnShow();
+      if (TRADING_TABS.has(btn.dataset.tab)) {
+        if (typeof window.refreshTradingHeader === 'function') Promise.resolve(window.refreshTradingHeader()).catch(() => {});
+        if (typeof window.renderTradingScreen === 'function') window.renderTradingScreen(btn.dataset.tab);
+      }
     });
   });
   // open the first tab of whichever group is active on load (Portfolio, by default)
@@ -292,6 +300,8 @@ function initNavGroups() {
     if (side && typeof setPerpSideTab === 'function') setPerpSideTab(side);
   } catch (e) {}
 }
+
+const TRADING_TABS = new Set(['autotrade', 'positions', 'hotcoins', 'marketdata', 'orderflow', 'coin', 'performance', 'health']);
 
 // ── ACCESSIBILITY + LEARNABILITY SYSTEM ─────────────────────────────────────
 // Every tab panel gets role=tabpanel + a compact per-tab header explaining what
@@ -388,6 +398,30 @@ const TAB_GUIDES = {
   trending: { title: 'Trending', what: 'Assets gaining attention across crypto and markets, ranked by momentum and search interest.',
     tips: ['Snapshots build up locally over time.', 'Click a row to open its chart.'],
     keys: {} },
+  autotrade: { title: 'Auto Trade', what: 'Automated signal-to-order pipeline — global and per-source auto levels, filters, risk limits, the decision funnel and the recent decision log.',
+    tips: ['The header strip above every screen shows venue mode, engine online/halted, effective auto level, equity and the kill switch.', 'Effective level is the lower of the Node setting and the engine per-source mode: off/paper never send, approve waits for cards/owner approval, auto_small/auto send only when the engine source mode also permits it.', 'Use per-source overrides to keep a noisy source off or paper while another runs; select “inherit” to remove an override.', 'Decision funnel counts every stage from received to protected; use the stage filter to isolate rejections.'],
+    keys: { 'Effective level': 'Lower of the Node auto level and the Rust engine mode for that source.', 'Paper': 'Simulated/recorded only — no exchange order.', 'Approve': 'Signal parks awaiting an owner/card approval before sending.', 'Auto_small': 'Sends automatically with reduced position caps.', 'Funnel': 'Counts of signals at each pipeline stage and rejection code.' } },
+  positions: { title: 'Positions', what: 'Open engine positions, awaiting-approval tickets, recent fills/fees/funding and the trade ledger, with manual close, stop-move, approve, kill/close-all and resume controls.',
+    tips: ['Close 25%/50%/100% sends a reduce-only partial or full close to the engine.', 'Move stop only moves protection toward profit; the engine rejects a stop that widens risk.', 'Kill cancels working orders, closes positions and halts new entries; Resume clears the halt only when no positions remain.', 'All actions are loopback-only and require the server running on this machine.'],
+    keys: { 'Stop': 'Protective stop price stored on the trade.', 'Reduce-only': 'An exit order that can shrink a position but never flip it.', 'Funding': 'Periodic perp payment recorded from income events.', 'Kill switch': 'Halt flag that blocks all new entries until the owner resumes.' } },
+  hotcoins: { title: 'Hot Coins', what: 'Coins ranked by a 1h hype score built from volume, price move, open interest, trade count and taker imbalance.',
+    tips: ['Overheated coins are excluded from automatic execution.', 'Click a symbol to open its Coin detail page.', 'Scores refresh from the server cache; snapshots persist locally for forward-return tracking.'],
+    keys: { 'Hype score': 'Composite of unusual activity factors, higher means more unusual.', 'Buy % / Sell %': 'Aggressive (taker) buy and sell share.', 'Trending': 'Whether the coin appears in the trending snapshot.' } },
+  marketdata: { title: 'Market Data', what: 'Local collected 5-minute metrics and candles for a symbol, plus a price chart and the collector/store health summary.',
+    tips: ['Enter a symbol such as BTCUSDT and pick a timeframe, then Load.', 'Candles fall back to live Binance klines when the local store has no bars yet.', 'Buy % is taker-buy quote volume divided by total quote volume.'],
+    keys: { 'Quote volume': 'USDT notional traded in the candle.', 'Delta': 'Aggressive buys minus aggressive sells.', 'Collector': 'Background poller that stores metrics/candles locally.' } },
+  orderflow: { title: 'Order Flow', what: 'Buy/sell pressure by timeframe, CVD series, order-book imbalance and recent aggregate trades for a symbol.',
+    tips: ['Use the symbol box to switch markets.', 'Buy/Sell % comes from taker volume in klines; book imbalance uses depth within ±0.5% and ±1% of mid.', 'CVD is the running sum of taker delta.'],
+    keys: { 'CVD': 'Cumulative volume delta — running sum of buy minus sell aggressive volume.', 'Imbalance': 'Bid versus ask depth share near mid.', 'Aggregate trades': 'Recent public trades with aggressor side.' } },
+  coin: { title: 'Coin', what: 'Single-coin detail — ticker, flow snapshot, latest metrics, hype history with forward returns and recent candles.',
+    tips: ['Search any Binance USDT perpetual symbol.', 'Hype history includes 15m/1h/4h/24h forward returns recorded by the maintenance job.', 'Buttons jump to Order Flow or Market Data for the same symbol.'],
+    keys: { 'Forward return': 'Percentage price change measured after a hype snapshot.', 'Buy %': 'Taker-buy share for the latest bar.', 'Hype state': 'Classification of the latest hype score.' } },
+  performance: { title: 'Performance', what: 'Closed-trade reports from the engine ledger and fills: net PnL after fees and funding, grouped by source, coin, exit type and hour.',
+    tips: ['Net = realised PnL − fees + funding; shadow/paper rows are excluded.', 'Exit type is derived from the engine close reason and TP/trail state.', 'Data comes from engine /status trades and recent fills.'],
+    keys: { 'Net PnL': 'Realised PnL minus fees plus funding.', 'Profit factor': 'Gross winning net divided by gross losing net.', 'R': 'Net PnL divided by initial stop risk.' } },
+  health: { title: 'Health', what: 'System health — engine status, market store and collector counts, decision-log size and connection requirements.',
+    tips: ['Start the Rust engine and Node server from the repo root so data/secrets.json and data/engine/* align.', 'The engine is the only process that sends exchange orders; secrets never reach the browser.'],
+    keys: { 'Halted': 'Engine has tripped the kill switch or daily-loss guard.', 'Collector blocked': 'Rate limiter is backing off after an exchange error.' } },
   settings: { title: 'Settings & API keys', what: 'API keys and provider health. Keys live only on the server (data/secrets.json, mode 0600) or environment variables — never in the browser.',
     tips: ['Add each provider’s key with its own field and Save, then press Test key or Test all.', 'Usage meters show per-minute and per-day budget use; your clicks get priority over background refreshes.', 'Keys are never stored in browser storage, exported, or returned raw — only masked hints and configured flags come back.', 'A keyless floor (L0) works with zero keys: missing keys only hide the features that depend on them.'],
     keys: { 'Vault': 'Server-side key store, reachable only from this computer with matching Host and Origin.', 'Keyless floor (L0)': 'Everything that can work without keys does; missing keys only hide dependent features.', 'Governor': 'Budget manager that limits background refreshes and prioritises interactive clicks.' } },

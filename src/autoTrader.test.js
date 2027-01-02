@@ -44,6 +44,9 @@ function rig(mode, engineMode, opts = {}) {
     now: () => NOW,
     tradeGuard: opts.tradeGuard,
     maxPerHour: opts.maxPerHour,
+    getClashInput: opts.getClashInput,
+    gradeFor: opts.gradeFor,
+    onDecision: opts.onDecision,
   });
   return { trader, approved, created };
 }
@@ -136,6 +139,143 @@ test('hourly cap is enforced', async () => {
   const second = await r.trader.onRecord({ ...record, id: 'r2' });
   assert.strictEqual(second.action, 'skipped');
   assert.match(second.reason, /hourly limit/);
+});
+
+test('scanner/pattern signals obey mute, open-coin, opposing-signal and engine-halt clash rules', async () => {
+  const ctxWith = (extra = {}) => async () => ({
+    settings: { mutes: [], autoApprove: false },
+    records: [],
+    openSymbols: [],
+    engineHalted: false,
+    ...extra,
+  });
+
+  let r = rig('cards', 'auto', {
+    getClashInput: ctxWith({ settings: { mutes: ['SOLUSDT'], autoApprove: false } }),
+  });
+  let out = await r.trader.onRecord(record);
+  assert.equal(out.action, 'skipped');
+  assert.equal(out.code, 'coin_muted');
+  assert.equal(r.created.length, 0);
+
+  r = rig('cards', 'auto', { getClashInput: ctxWith({ openSymbols: ['SOLUSDT'] }) });
+  out = await r.trader.onRecord(record);
+  assert.equal(out.action, 'skipped');
+  assert.equal(out.code, 'open_trade_on_coin');
+  assert.match(out.reason, /open trade/);
+  assert.equal(r.created.length, 0);
+
+  r = rig('cards', 'auto', {
+    getClashInput: ctxWith({ records: [{
+      id: 'opp-new', kind: 'signal', state: 'NEW', symbol: 'SOLUSDT', side: 'short',
+      expiresAt: NOW + 1000,
+    }] }),
+  });
+  out = await r.trader.onRecord(record);
+  assert.equal(out.action, 'blocked');
+  assert.equal(out.code, 'opposing_signal');
+  assert.deepEqual(out.blockOpposing, ['opp-new']);
+  assert.equal(r.created.length, 0);
+
+  r = rig('cards', 'auto', {
+    getClashInput: ctxWith({ records: [{
+      id: 'opp-card', kind: 'signal', state: 'CARD', symbol: 'SOLUSDT', side: 'short',
+      expiresAt: NOW + 1000,
+    }] }),
+  });
+  out = await r.trader.onRecord(record);
+  assert.equal(out.action, 'blocked');
+  assert.equal(out.code, 'opposing_card');
+  assert.deepEqual(out.blockOpposing || [], []);
+  assert.equal(r.created.length, 0);
+
+  // An expired opposing signal no longer blocks.
+  r = rig('cards', 'auto', {
+    getClashInput: ctxWith({ records: [{
+      id: 'opp-expired', kind: 'signal', state: 'NEW', symbol: 'SOLUSDT', side: 'short',
+      expiresAt: NOW - 1,
+    }] }),
+  });
+  out = await r.trader.onRecord(record);
+  assert.equal(out.action, 'card');
+
+  r = rig('cards', 'auto', { getClashInput: ctxWith({ engineHalted: true }) });
+  out = await r.trader.onRecord(record);
+  assert.equal(out.action, 'skipped');
+  assert.equal(out.code, 'engine_halted');
+  assert.equal(r.created.length, 0);
+
+  r = rig('cards', 'auto', { getClashInput: async () => { throw new Error('engine down'); } });
+  out = await r.trader.onRecord(record);
+  assert.equal(out.action, 'skipped');
+  assert.equal(out.code, 'clash_check_failed');
+  assert.match(out.reason, /engine down/);
+  assert.equal(r.created.length, 0);
+});
+
+test('simultaneous opposing scanner signals block both in one batch', async () => {
+  const decisions = [];
+  const r = rig('cards', 'auto', {
+    getClashInput: async () => ({ settings: {}, records: [], openSymbols: [], engineHalted: false }),
+    onDecision: (rec, result) => { decisions.push({ id: rec.id, result }); },
+  });
+  const pLong = r.trader.onRecord({ ...record, id: 'same-long', symbol: 'SOLUSDT', side: 'long' });
+  const pShort = r.trader.onRecord({ ...record, id: 'same-short', symbol: 'SOLUSDT', side: 'short' });
+  const [longOut, shortOut] = await Promise.all([pLong, pShort]);
+  assert.equal(longOut.action, 'blocked');
+  assert.equal(shortOut.action, 'blocked');
+  assert.equal(longOut.code, 'opposing_signal');
+  assert.equal(shortOut.code, 'opposing_signal');
+  assert.deepEqual(longOut.blockOpposing, ['same-short']);
+  assert.deepEqual(shortOut.blockOpposing, ['same-long']);
+  assert.equal(r.created.length, 0);
+  assert.equal(decisions.length, 2);
+});
+
+test('simultaneous scanner signals are ordered by grade then volume jump', async () => {
+  const r = rig('cards', 'auto', {
+    getClashInput: async () => ({ settings: {}, records: [], openSymbols: [], engineHalted: false }),
+  });
+  const calls = [
+    r.trader.onRecord({ ...record, id: 'c', symbol: 'ADAUSDT', grade: 'C', volumeJump: 9 }),
+    r.trader.onRecord({ ...record, id: 'b-highvol', symbol: 'XRPUSDT', grade: 'B', volumeJump: 8 }),
+    r.trader.onRecord({ ...record, id: 'a', symbol: 'BTCUSDT', grade: 'A', volumeJump: 1.6 }),
+    r.trader.onRecord({ ...record, id: 'b-lowvol', symbol: 'ETHUSDT', grade: 'B', volumeJump: 3 }),
+  ];
+  await Promise.all(calls);
+  assert.deepEqual(r.created.map(s => s.id), ['a', 'b-highvol', 'b-lowvol', 'c']);
+});
+
+test('cards mode honors owner /auto on (shared autoApprove) only when the engine source is automatic', async () => {
+  const clash = (autoApprove) => async () => ({
+    settings: { autoApprove, mutes: [] }, records: [], openSymbols: [], engineHalted: false,
+  });
+  const on = rig('cards', 'auto_small', { getClashInput: clash(true) });
+  let out = await on.trader.onRecord(record);
+  assert.equal(out.action, 'submitted');
+  assert.deepEqual(on.approved, ['p1']);
+
+  const off = rig('cards', 'auto_small', { getClashInput: clash(false) });
+  out = await off.trader.onRecord(record);
+  assert.equal(out.action, 'card');
+  assert.equal(off.approved.length, 0);
+
+  const approveEach = rig('cards', 'approve_each', { getClashInput: clash(true) });
+  out = await approveEach.trader.onRecord(record);
+  assert.equal(out.action, 'card');
+  assert.equal(approveEach.approved.length, 0);
+
+  const shadow = rig('cards', 'shadow', { getClashInput: clash(true) });
+  out = await shadow.trader.onRecord(record);
+  assert.equal(out.action, 'card');
+  assert.equal(shadow.approved.length, 0);
+
+  // AUTOTRADE=off stays off even if autoApprove was saved earlier.
+  const offMode = rig('off', 'auto_small', { getClashInput: clash(true) });
+  out = await offMode.trader.onRecord(record);
+  assert.equal(out.action, 'off');
+  assert.equal(offMode.approved.length, 0);
+  assert.equal(offMode.created.length, 0);
 });
 
 test('volume ranking and change', () => {

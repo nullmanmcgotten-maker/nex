@@ -141,6 +141,8 @@ cd .. && ./engine/target/release/nexus-engine        # 127.0.0.1:8787
 PORT=3123 node server.js                              # http://localhost:3123
 
 # 2b. Optional four-agent Telegram mode (suppresses built-in card/alert senders)
+# AUTOTRADE=cards sends scanner/pattern cards; the owner's /auto on in the
+# Executor chat then promotes them to auto-approval once the engine mode is auto/auto_small.
 NEXUS_FOUR_AGENTS=1 AUTOTRADE=cards PORT=3123 node server.js
 # In another terminal, configure agentsplan/agents/.env (see .env.example)
 cd agentsplan/agents && npm start

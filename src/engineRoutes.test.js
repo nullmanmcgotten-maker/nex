@@ -237,3 +237,62 @@ test('POST /close and /resume surface engine conflicts as errors', async () => {
   assert.equal(r.status, 409);
   assert.match(r.json.error, /cannot resume/);
 });
+
+test('POST /api/trades/:id/close and /stop forward manual actions with validation', async () => {
+  const calls = [];
+  const routes = createEngineRoutes({ client: makeClient({
+    closeTrade: async (id, percent, reason) => { calls.push(['closeTrade', id, percent, reason]); return { ok: true, closed_qty: '0.05' }; },
+    moveStop: async (id, price, reason) => { calls.push(['moveStop', id, price, reason]); return { ok: true, stop: price }; },
+  }) });
+  const H = { 'x-nexus-settings': '1' };
+
+  let r = await call(routes, { url: '/api/trades/t1/close', method: 'POST', body: { percent: 50 } });
+  assert.equal(r.status, 403, 'requires X-Nexus-Settings');
+  assert.equal(calls.length, 0);
+
+  r = await call(routes, { url: '/api/trades/manual%3Aabc/close', method: 'POST', headers: H, body: { percent: 25, reason: 'trim' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  assert.deepEqual(calls.at(-1), ['closeTrade', 'manual:abc', 25, 'trim']);
+
+  r = await call(routes, { url: '/api/trades/t2/close', method: 'POST', headers: H, body: {} });
+  assert.equal(r.status, 200);
+  assert.deepEqual(calls.at(-1), ['closeTrade', 't2', 100, undefined]);
+
+  for (const percent of [0, -5, 101, 'abc']) {
+    const before = calls.length;
+    r = await call(routes, { url: '/api/trades/t3/close', method: 'POST', headers: H, body: { percent } });
+    assert.equal(r.status, 400, `percent ${percent}`);
+    assert.equal(calls.length, before, 'invalid percent is not forwarded');
+  }
+
+  r = await call(routes, { url: '/api/trades/t1/stop', method: 'POST', headers: H, body: { price: '65000.5', reason: 'trail' } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(calls.at(-1), ['moveStop', 't1', '65000.5', 'trail']);
+
+  r = await call(routes, { url: '/api/trades/t1/stop', method: 'POST', headers: H, body: { price: 64000 } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(calls.at(-1), ['moveStop', 't1', '64000', undefined]);
+
+  for (const price of ['', 'abc', '-1', '0', null]) {
+    const before = calls.length;
+    r = await call(routes, { url: '/api/trades/t1/stop', method: 'POST', headers: H, body: { price } });
+    assert.equal(r.status, 400, `price ${price}`);
+    assert.equal(calls.length, before);
+  }
+
+  r = await call(routes, { url: '/api/trades/t1/close', method: 'GET' });
+  assert.equal(r.status, 405);
+  r = await call(routes, { url: '/api/trades/t1/other', method: 'POST', headers: H, body: {} });
+  assert.equal(r.status, 404);
+  r = await call(routes, { url: '/api/trades/%E0%A4%A/close', method: 'POST', headers: H, body: {} });
+  assert.equal(r.status, 400);
+  r = await call(routes, { url: '/api/trades/%20/stop', method: 'POST', headers: H, body: { price: '1' } });
+  assert.equal(r.status, 400);
+
+  const unsupported = createEngineRoutes({ client: makeClient() });
+  r = await call(unsupported, { url: '/api/trades/t1/close', method: 'POST', headers: H, body: {} });
+  assert.equal(r.status, 503);
+  r = await call(unsupported, { url: '/api/trades/t1/stop', method: 'POST', headers: H, body: { price: '1' } });
+  assert.equal(r.status, 503);
+});

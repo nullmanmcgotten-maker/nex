@@ -10,7 +10,7 @@
  * Events are bucketed per symbol in 5-minute blocks so a busy market cannot
  * grow memory without bound. No order is ever placed from this module.
  */
-const DEFAULT_URL = 'wss://fstream.binance.com/ws/!forceOrder@arr';
+const DEFAULT_URL = 'wss://fstream.binance.com/market/ws/!forceOrder@arr';
 const RETENTION_MS = 24 * 3600_000;
 
 function parseForceOrders(raw) {

@@ -419,6 +419,8 @@ impl Venue for OandaVenue {
             max_leverage: Decimal::from(30),
             conversion_rate,
             note: if open { None } else { Some("forex market closed (weekend)".into()) },
+            price_as_of_ms: None,
+            last_candle_close_ms: None,
         })
     }
 

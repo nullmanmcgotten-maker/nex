@@ -25,7 +25,7 @@ test('tracker buckets SELL fills as long liquidations and BUY fills as short', (
   assert.equal(snap.totalUsd, 1500);
   assert.equal(snap.undercounted, true);
   assert.equal(snap.available, true);
-  assert.equal(snap.streamUrl, 'wss://fstream.binance.com/ws/!forceOrder@arr');
+  assert.equal(snap.streamUrl, 'wss://fstream.binance.com/market/ws/!forceOrder@arr');
   assert.equal(tracker.snapshot('BTCUSDT', clock + 2000).totalUsd, 0);
 });
 
@@ -61,7 +61,7 @@ test('start and stop with a fake WebSocket connection', () => {
   const tracker = createLiquidationTracker({ WebSocketImpl: FakeWS, now: () => 1000 });
   tracker.start();
   assert.equal(created.length, 1);
-  assert.equal(created[0].url, 'wss://fstream.binance.com/ws/!forceOrder@arr');
+  assert.equal(created[0].url, 'wss://fstream.binance.com/market/ws/!forceOrder@arr');
   assert.equal(tracker.status().running, true);
   created[0].onopen();
   created[0].onmessage({ data: JSON.stringify({ o: { s: 'SOLUSDT', S: 'SELL', z: '1', ap: '100' } }) });

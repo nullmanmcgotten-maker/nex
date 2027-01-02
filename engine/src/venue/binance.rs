@@ -6,7 +6,7 @@
 
 use super::{
     AccountSnapshot, Fill, Order, Position, ProtectiveKind, ProtectiveOrder, Rules, Venue, VenueError,
-    VenueOrder, VenueOrderStatus, VenuePosition,
+    VenueIncome, VenueOrder, VenueOrderStatus, VenuePosition, VenueUserTrade,
 };
 use crate::executor::now_ms;
 use crate::risk::round_to_step;
@@ -289,12 +289,92 @@ impl BinanceVenue {
         Self {
             api_key,
             api_secret,
-            base_url: if testnet { TESTNET.into() } else { MAINNET.into() },
+            base_url: if testnet {
+                // Only the two known test hosts may be selected, so keys cannot be sent elsewhere.
+                match std::env::var("NEXUS_BINANCE_BASE") {
+                    Ok(u) if u == "https://demo-fapi.binance.com" => u,
+                    _ => TESTNET.into(),
+                }
+            } else {
+                MAINNET.into()
+            },
             client,
             leverage: leverage.max(1),
             symbol_info: Mutex::new(HashMap::new()),
             symbols_by_client: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Startup checks: clock skew and one-way position mode. Err means do not trade.
+    /// Network failures only warn, so a restart can still manage open trades later.
+    pub async fn preflight(&self) -> Result<(), String> {
+        match self.request("GET", "/fapi/v1/time", vec![], false).await {
+            Ok(v) => {
+                let server = v["serverTime"].as_i64().unwrap_or(0);
+                let local = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if server > 0 && (local - server).abs() > 1000 {
+                    return Err(format!("clock is {} ms off Binance; sync the system time", local - server));
+                }
+            }
+            Err(_) => tracing::warn!("preflight: could not read server time"),
+        }
+        if !self.api_key.is_empty() {
+            // API key permission / validity check. A futures key must be able to read
+            // the futures account and trade; withdrawal is not part of futures endpoints
+            // and should be disabled on the key itself.
+            match self.request("GET", "/fapi/v2/account", vec![], true).await {
+                Ok(v) => {
+                    if v.get("canTrade").and_then(|x| x.as_bool()) == Some(false) {
+                        return Err("API key cannot trade futures (canTrade=false)".into());
+                    }
+                    if v.get("canWithdraw").and_then(|x| x.as_bool()) == Some(true) {
+                        tracing::warn!("preflight: account reports canWithdraw=true — use a futures-only key with withdrawals disabled");
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "API key check failed (needs futures permission on {}): {e}",
+                        self.base_url
+                    ));
+                }
+            }
+            match self.request("GET", "/fapi/v1/positionSide/dual", vec![], true).await {
+                Ok(v) if v["dualSidePosition"].as_bool() == Some(true) => {
+                    return Err("account is in hedge mode; switch to one-way position mode".into());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "could not read position mode (needs futures permission): {e}"
+                    ));
+                }
+            }
+        }
+        tracing::info!(base = %self.base_url, key_configured = !self.api_key.is_empty(), "binance startup checks passed (time, one-way mode, key permissions)");
+        Ok(())
+    }
+
+    /// Create a user-data listen key for the `/private` WebSocket stream.
+    pub async fn create_listen_key(&self) -> Result<String, VenueError> {
+        let v = self.request("POST", "/fapi/v1/listenKey", vec![], true).await?;
+        v.get("listenKey")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| VenueError::Other("listenKey missing in response".into()))
+    }
+
+    /// Refresh the 60-minute listen key (Binance requires keepalive every 30 min).
+    pub async fn keepalive_listen_key(&self, key: &str) -> Result<(), VenueError> {
+        self.request("PUT", "/fapi/v1/listenKey", vec![("listenKey".into(), key.to_string())], true)
+            .await
+            .map(|_| ())
+    }
+
+    pub fn is_mainnet(&self) -> bool {
+        self.base_url == MAINNET
     }
 
     pub fn from_env(testnet: bool, leverage: u32) -> Self {
@@ -562,6 +642,25 @@ impl Venue for BinanceVenue {
         } else {
             Decimal::ZERO
         };
+        let price_as_of_ms = book.get("time").and_then(|x| x.as_i64()).filter(|t| *t > 0);
+        let last_candle_close_ms = match self
+            .request(
+                "GET",
+                "/fapi/v1/klines",
+                vec![
+                    ("symbol".into(), symbol.to_string()),
+                    ("interval".into(), "1m".into()),
+                    ("limit".into(), "2".into()),
+                ],
+                false,
+            )
+            .await
+        {
+            Ok(v) => v
+                .as_array()
+                .and_then(|rows| rows.iter().filter_map(|r| r.as_array()).filter(|a| a.len() > 6).filter_map(|a| a[6].as_i64()).filter(|t| *t < now_ms()).max()),
+            Err(_) => None,
+        };
         Ok(Rules {
             tradable: info.tradable && last_price > Decimal::ZERO,
             last_price,
@@ -573,6 +672,8 @@ impl Venue for BinanceVenue {
             max_leverage: Decimal::from(20),
             conversion_rate: Decimal::ONE,
             note: None,
+            price_as_of_ms,
+            last_candle_close_ms,
         })
     }
 
@@ -718,6 +819,112 @@ impl Venue for BinanceVenue {
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn close_partial(&self, symbol: &str, side: Side, qty: Decimal) -> Result<(), VenueError> {
+        let info = self.symbol_info(symbol).await?;
+        let qty = crate::risk::floor_to_step(qty, info.step_size);
+        if qty <= Decimal::ZERO {
+            return Err(VenueError::Rejected("partial close qty rounds to zero".into()));
+        }
+        let exit_side = match side {
+            Side::Long => "SELL",
+            Side::Short => "BUY",
+        };
+        let cid = format!("nxpart{}", (now_ms() % 1_000_000_000_000) as u64);
+        let params = vec![
+            ("symbol".into(), symbol.to_string()),
+            ("side".into(), exit_side.to_string()),
+            ("type".into(), "MARKET".into()),
+            ("quantity".into(), fmt_dec(qty)),
+            ("reduceOnly".into(), "true".into()),
+            ("newClientOrderId".into(), cid),
+            ("newOrderRespType".into(), "RESULT".into()),
+        ];
+        let resp = self.request("POST", "/fapi/v1/order", params, true).await?;
+        let status = resp.get("status").and_then(|x| x.as_str()).unwrap_or("");
+        if status == "REJECTED" || status == "EXPIRED" || status == "CANCELED" {
+            return Err(VenueError::Rejected(format!("partial close status {status}")));
+        }
+        Ok(())
+    }
+
+    async fn user_trades(&self, symbol: &str, since_ms: i64) -> Result<Vec<VenueUserTrade>, VenueError> {
+        let v = self
+            .request(
+                "GET",
+                "/fapi/v1/userTrades",
+                vec![
+                    ("symbol".into(), symbol.to_string()),
+                    ("startTime".into(), since_ms.max(0).to_string()),
+                    ("limit".into(), "1000".into()),
+                ],
+                true,
+            )
+            .await?;
+        let mut out = Vec::new();
+        for row in v.as_array().cloned().unwrap_or_default() {
+            let price = row.get("price").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+            let qty = row.get("qty").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+            let fee = row.get("commission").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+            let rpnl = row.get("realizedPnl").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+            let id = row.get("id").and_then(|x| x.as_i64()).map(|n| n.to_string())
+                .or_else(|| row.get("id").and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            let order_id = row.get("orderId").and_then(|x| x.as_i64()).map(|n| n.to_string())
+                .or_else(|| row.get("orderId").and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            if id.is_empty() || qty <= Decimal::ZERO {
+                continue;
+            }
+            out.push(VenueUserTrade {
+                id,
+                order_id,
+                price,
+                qty,
+                fee,
+                fee_asset: row.get("commissionAsset").and_then(|x| x.as_str()).unwrap_or("USDT").to_string(),
+                realized_pnl: rpnl,
+                side: row.get("side").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                ts: row.get("time").and_then(|x| x.as_i64()).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn income(&self, symbol: &str, since_ms: i64) -> Result<Vec<VenueIncome>, VenueError> {
+        let v = self
+            .request(
+                "GET",
+                "/fapi/v1/income",
+                vec![
+                    ("symbol".into(), symbol.to_string()),
+                    ("incomeType".into(), "FUNDING".into()),
+                    ("startTime".into(), since_ms.max(0).to_string()),
+                    ("limit".into(), "1000".into()),
+                ],
+                true,
+            )
+            .await?;
+        let mut out = Vec::new();
+        for row in v.as_array().cloned().unwrap_or_default() {
+            let amount = row.get("income").and_then(|x| x.as_str()).and_then(|s| parse_decimal(s).ok()).unwrap_or(Decimal::ZERO);
+            let id = row.get("tranId").and_then(|x| x.as_i64()).map(|n| n.to_string())
+                .or_else(|| row.get("tranId").and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            if id.is_empty() || amount == Decimal::ZERO {
+                continue;
+            }
+            out.push(VenueIncome {
+                id,
+                symbol: row.get("symbol").and_then(|x| x.as_str()).unwrap_or(symbol).to_string(),
+                income_type: row.get("incomeType").and_then(|x| x.as_str()).unwrap_or("FUNDING").to_string(),
+                income: amount,
+                asset: row.get("asset").and_then(|x| x.as_str()).unwrap_or("USDT").to_string(),
+                ts: row.get("time").and_then(|x| x.as_i64()).unwrap_or(0),
+            });
+        }
+        Ok(out)
     }
 
     async fn close(&self, symbol: &str) -> Result<(), VenueError> {

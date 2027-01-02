@@ -185,7 +185,7 @@ fn ws_url(testnet: bool, streams: &str) -> String {
     if testnet {
         format!("wss://stream.binancefuture.com/stream?streams={streams}")
     } else {
-        format!("wss://fstream.binance.com/stream?streams={streams}")
+        format!("wss://fstream.binance.com/market/stream?streams={streams}")
     }
 }
 
@@ -254,7 +254,14 @@ pub fn spawn_binance_kline_stream(
                     ping.tick().await;
                     loop {
                         tokio::select! {
-                            msg = read.next() => {
+                            msg = tokio::time::timeout(Duration::from_secs(120), read.next()) => {
+                                let msg = match msg {
+                                    Ok(m) => m,
+                                    Err(_) => {
+                                        tracing::warn!(streams = %streams, "kline WebSocket silent for 120s; reconnecting");
+                                        break;
+                                    }
+                                };
                                 match msg {
                                     Some(Ok(msg)) => {
                                         let text = match msg {
@@ -299,6 +306,99 @@ pub fn window_contiguous(candles: &[Candle], interval_ms: i64) -> bool {
         return true;
     }
     candles.windows(2).all(|w| w[1].open_time - w[0].open_time == interval_ms)
+}
+
+/// Spawn the Binance user-data (`/private`) stream. Order and account events
+/// trigger an immediate reconcile pass; the 5-second reconciler timer stays as backup.
+/// Every message is checked for freshness so a silently dead socket is reconnected.
+pub fn spawn_binance_user_stream(
+    venue: Arc<crate::venue::binance::BinanceVenue>,
+    engine: Arc<crate::executor::Engine>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        use futures_util::SinkExt;
+        loop {
+            let key = match venue.create_listen_key().await {
+                Ok(k) => k,
+                Err(e) => {
+                    tracing::warn!(error = %e, "user data stream: listenKey failed; retrying");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+            };
+            let host = if venue.is_mainnet() {
+                "wss://fstream.binance.com"
+            } else {
+                "wss://stream.binancefuture.com"
+            };
+            let url = format!("{host}/private/ws/{key}");
+            match tokio_tungstenite::connect_async(url.as_str()).await {
+                Ok((ws, _)) => {
+                    tracing::info!("Binance user data stream connected (/private)");
+                    let (mut sink, mut read) = ws.split();
+                    let mut keepalive = tokio::time::interval(Duration::from_secs(30 * 60));
+                    keepalive.tick().await;
+                    let mut last_msg = tokio::time::Instant::now();
+                    loop {
+                        tokio::select! {
+                            msg = tokio::time::timeout(Duration::from_secs(120), read.next()) => {
+                                let msg = match msg {
+                                    Ok(m) => m,
+                                    Err(_) => {
+                                        tracing::warn!(silent_ms = last_msg.elapsed().as_millis() as u64, "user data stream silent for 120s; reconnecting");
+                                        break;
+                                    }
+                                };
+                                match msg {
+                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                                        last_msg = tokio::time::Instant::now();
+                                        let root: Value = match serde_json::from_str(t.as_str()) {
+                                            Ok(v) => v,
+                                            Err(_) => continue,
+                                        };
+                                        let event = root.get("e").and_then(|x| x.as_str()).unwrap_or("");
+                                        match event {
+                                            "listenKeyExpired" => {
+                                                tracing::warn!("user data stream listenKey expired; reconnecting");
+                                                break;
+                                            }
+                                            "ORDER_TRADE_UPDATE" | "ACCOUNT_UPDATE" => {
+                                                tracing::info!(event, "user data event; reconciling");
+                                                match engine.reconcile_once().await {
+                                                    Ok(rep) => tracing::info!(
+                                                        checked = rep.checked,
+                                                        closed = rep.closed,
+                                                        protected = rep.protected,
+                                                        "user data reconcile"
+                                                    ),
+                                                    Err(e) => tracing::error!(error = %e, "user data reconcile failed"),
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(p))) => {
+                                        last_msg = tokio::time::Instant::now();
+                                        let _ = sink.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                                    }
+                                    Some(Ok(_)) => { last_msg = tokio::time::Instant::now(); }
+                                    Some(Err(e)) => { tracing::warn!(error = %e, "user data stream error"); break; }
+                                    None => break,
+                                }
+                            }
+                            _ = keepalive.tick() => {
+                                if let Err(e) = venue.keepalive_listen_key(&key).await {
+                                    tracing::warn!(error = %e, "user data stream keepalive failed");
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "user data stream connect failed; retrying"),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    })
 }
 
 #[cfg(test)]

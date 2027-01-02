@@ -26,12 +26,16 @@ function volumeChange(candles, now = Date.now()) {
 }
 
 /** Keeps the scanner list topped up. Coins you added yourself are never removed. */
-function createUniverseSync({ scanner, binance, timeframes = ['5m', '15m'], size = 20, minQuoteVolume = 50e6, log = () => {} }) {
+function createUniverseSync({ scanner, binance, timeframes = ['5m', '15m'], size = 20, minQuoteVolume = 50e6, extra = null, log = () => {} }) {
   const added = new Set(); // coins this run added; after a restart they count as yours
   return async function sync() {
     const ranked = rankByVolume(await binance.tickers24h(), { size, minQuoteVolume });
     if (!ranked.length) return { added: 0, removed: 0 }; // bad feed: keep the list
     const wanted = new Set(ranked.map(r => r.symbol));
+    if (extra) {
+      try { for (const s of await extra()) wanted.add(s); }
+      catch (e) { log('hot coins unavailable', e.message); }
+    }
     let removed = 0;
     for (const symbol of [...added]) {
       if (wanted.has(symbol)) continue;

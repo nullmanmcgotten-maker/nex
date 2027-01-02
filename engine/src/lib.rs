@@ -5,6 +5,7 @@ pub mod api;
 pub mod config;
 pub mod executor;
 pub mod ledger;
+pub mod limits;
 pub mod market;
 pub mod modes;
 pub mod reconcile;

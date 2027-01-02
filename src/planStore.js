@@ -124,6 +124,9 @@ function createPlanStore(opts = {}) {
   const file = path.join(dataDir, 'plans.json');
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const engine = opts.engine || null;
+  const decisions = opts.decisions || null;
+  const decide = (x, stage, result, code, message) => { if (decisions) decisions.record({ signal_id: x.signalId || x.id || null, symbol: x.symbol, source: x.source, stage, result, code: code || null, message: message || null }); };
+  const filtersProvider = typeof opts.filtersProvider === 'function' ? opts.filtersProvider : null;
   const priceProvider = typeof opts.priceProvider === 'function' ? opts.priceProvider : null;
   const notify = typeof opts.notify === 'function' ? opts.notify : null;
   const editTelegram = typeof opts.editTelegram === 'function' ? opts.editTelegram : null;
@@ -258,9 +261,24 @@ function createPlanStore(opts = {}) {
     sweepExpired();
     const t = now();
     const cfg = { ...mergedSettings(settings), now: Number.isFinite(Number(settings.now)) ? Number(settings.now) : t };
+    // Size with the exchange's real filters so the card matches the engine.
+    if (filtersProvider && signal && signal.symbol && !/oanda/i.test(String(venue || ''))) {
+      try {
+        const x = await filtersProvider(signal.symbol);
+        for (const k of ['stepSize', 'minQty', 'minNotional']) {
+          if (x && Number(x[k]) > 0) cfg[k] = Number(x[k]);
+        }
+      } catch (_) { /* engine preview still enforces the filters */ }
+    }
     const proposed = planner.propose(signal, candles, cfg);
-    if (!proposed.ok) return proposed;
+    if (!proposed.ok) {
+      decide(signal || {}, 'planner', 'rejected', proposed.code, proposed.reason || proposed.error);
+      return proposed;
+    }
+    decide(signal || {}, 'planner', 'passed');
     const p = proposed.plan;
+    // Keep the exchange filters so later edits round the same way.
+    if (cfg.stepSize > 0) p.stepSize = cfg.stepSize;
     const id = makeId(signal && signal.id ? signal.id : null);
     const existing = state.plans.find(x => x.id === id);
     if (existing) return { ok: true, plan: clone(existing), duplicate: true };
@@ -377,9 +395,12 @@ function createPlanStore(opts = {}) {
     p.engineReason = outcome && outcome.reason ? String(outcome.reason) : null;
     if (st === 'REJECTED' || st === 'FAILED') p.status = 'failed';
     else if (st === 'PROTECTED' || st === 'FILLED' || st === 'CLOSED' || st === 'TP1_DONE' || st === 'TP2_DONE') p.status = 'filled';
+    else if (st === 'SHADOW') p.status = 'recorded_shadow';
+    else if (st === 'PAPER') p.status = 'recorded_paper';
     else p.status = 'sent';
     p.updatedAt = t;
     p.completedAt = t;
+    decide(p, 'sent', p.status, st, p.engineReason);
     p.actionLog.push({
       action: 'approved', at: t, source, status: p.status,
       engineStatus: p.engineStatus, engineReason: p.engineReason,

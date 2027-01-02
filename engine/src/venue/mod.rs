@@ -32,6 +32,12 @@ pub struct Rules {
     #[serde(with = "crate::signal::dec_str")]
     pub conversion_rate: Decimal,
     pub note: Option<String>,
+    /// Exchange timestamp of the price snapshot, when the venue provides one.
+    #[serde(default)]
+    pub price_as_of_ms: Option<i64>,
+    /// Close time of the newest closed reference candle, when available.
+    #[serde(default)]
+    pub last_candle_close_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -161,6 +167,31 @@ impl VenueError {
     }
 }
 
+/// One execution reported by the exchange (`userTrades` / fills).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VenueUserTrade {
+    pub id: String,
+    pub order_id: String,
+    pub price: Decimal,
+    pub qty: Decimal,
+    pub fee: Decimal,
+    pub fee_asset: String,
+    pub realized_pnl: Decimal,
+    pub side: String,
+    pub ts: i64,
+}
+
+/// One income record (funding, commission rebate, etc.).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VenueIncome {
+    pub id: String,
+    pub symbol: String,
+    pub income_type: String,
+    pub income: Decimal,
+    pub asset: String,
+    pub ts: i64,
+}
+
 impl fmt::Display for VenueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -194,4 +225,16 @@ pub trait Venue: Send + Sync {
     async fn close(&self, symbol: &str) -> Result<(), VenueError>;
     /// Venues whose lookup needs a symbol (Binance) cache it here before sending or reconciling.
     fn remember_symbol(&self, _client_id: &str, _symbol: &str) {}
+    /// Partially reduce an open position. Only implemented by venues that support it.
+    async fn close_partial(&self, _symbol: &str, _side: Side, _qty: Decimal) -> Result<(), VenueError> {
+        Err(VenueError::Rejected("partial close is not supported by this venue".into()))
+    }
+    /// Executions for a symbol since a timestamp (used for fee/net-PnL accounting).
+    async fn user_trades(&self, _symbol: &str, _since_ms: i64) -> Result<Vec<VenueUserTrade>, VenueError> {
+        Ok(Vec::new())
+    }
+    /// Funding / commission income for a symbol since a timestamp.
+    async fn income(&self, _symbol: &str, _since_ms: i64) -> Result<Vec<VenueIncome>, VenueError> {
+        Ok(Vec::new())
+    }
 }

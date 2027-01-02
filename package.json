@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test src/*.test.js src/signalEngine/*.test.js",
+    "test": "node --test src/*.test.js src/signalEngine/*.test.js src/market/*.test.js",
     "backtest:ta": "node src/signalEngine/runTaBacktest.js",
     "report:approvals": "node src/signalEngine/reportApprovalStats.js"
   },

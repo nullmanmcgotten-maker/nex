@@ -18,7 +18,15 @@
     "maxDrawdownPct": "6",
     "maxSpreadPct": "0.10",
     "maxPriceMovePct": "1.0",
-    "maxLeverage": "3"
+    "maxLeverage": "3",
+    "maxTotalRiskPct": "1.5",
+    "maxTradesPerDay": 6,
+    "lossPauseCount": 3,
+    "lossPauseMinutes": 240,
+    "cooldownMinutes": 60,
+    "stalePriceMs": 10000,
+    "maxStaleCandles": 2,
+    "maxFundingAgainstPct": "0.05"
   },
   "modes": {
     "telegram:*": "shadow",
@@ -38,5 +46,9 @@
   "ws_interval": "1m",
   "reconcile_interval_ms": 5000,
   "risk_interval_ms": 5000,
-  "unknown_grace_ms": 5000
+  "unknown_grace_ms": 5000,
+  "time_stop_candles": 0,
+  "time_stop_r": "0.5",
+  "opposite_signal_exit": false,
+  "user_stream_enabled": true
 }

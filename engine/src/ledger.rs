@@ -186,6 +186,23 @@ fn decode_exit(raw: Option<String>) -> ExitState {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FillRow {
+    pub id: i64,
+    pub trade_id: String,
+    pub order_id: String,
+    pub kind: String,
+    #[serde(with = "crate::signal::dec_str")]
+    pub price: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub qty: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub fee: Decimal,
+    #[serde(with = "crate::signal::dec_str")]
+    pub funding: Decimal,
+    pub ts: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Trade {
     pub id: String,
     pub source: String,
@@ -400,6 +417,19 @@ impl Ledger {
               updated_at INTEGER NOT NULL,
               reason TEXT
             );
+            CREATE TABLE IF NOT EXISTS fills (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              trade_id TEXT NOT NULL,
+              order_id TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              price TEXT NOT NULL,
+              qty TEXT NOT NULL,
+              fee TEXT NOT NULL DEFAULT '0',
+              funding TEXT NOT NULL DEFAULT '0',
+              ts INTEGER NOT NULL,
+              UNIQUE(trade_id, order_id, kind, ts)
+            );
+            CREATE INDEX IF NOT EXISTS idx_fills_trade ON fills(trade_id);
             "#,
         )?;
         // Migrate older ledgers that predate Phase 4 tiered exits.
@@ -609,6 +639,69 @@ impl Ledger {
                 from_status: r.get(3)?,
                 to_status: r.get(4)?,
                 reason: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Record an execution/fee/funding row. Duplicate (trade_id, order_id, kind, ts)
+    /// rows are ignored so repeated userTrades/income syncs are idempotent.
+    pub fn record_fill(
+        &self,
+        trade_id: &str,
+        order_id: &str,
+        kind: &str,
+        price: Decimal,
+        qty: Decimal,
+        fee: Decimal,
+        funding: Decimal,
+        ts: i64,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO fills (trade_id, order_id, kind, price, qty, fee, funding, ts) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![trade_id, order_id, kind, ds(price), ds(qty), ds(fee), ds(funding), ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn fills_for(&self, trade_id: &str) -> SqlResult<Vec<FillRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, trade_id, order_id, kind, price, qty, fee, funding, ts FROM fills WHERE trade_id = ?1 ORDER BY ts ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![trade_id], |r| {
+            Ok(FillRow {
+                id: r.get(0)?,
+                trade_id: r.get(1)?,
+                order_id: r.get(2)?,
+                kind: r.get(3)?,
+                price: Decimal::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                qty: Decimal::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                fee: Decimal::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                funding: Decimal::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                ts: r.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn recent_fills(&self, limit: usize) -> SqlResult<Vec<FillRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, trade_id, order_id, kind, price, qty, fee, funding, ts FROM fills ORDER BY ts DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(FillRow {
+                id: r.get(0)?,
+                trade_id: r.get(1)?,
+                order_id: r.get(2)?,
+                kind: r.get(3)?,
+                price: Decimal::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                qty: Decimal::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                fee: Decimal::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                funding: Decimal::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                ts: r.get(8)?,
             })
         })?;
         rows.collect()

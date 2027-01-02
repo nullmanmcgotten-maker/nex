@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NEXUS hot coins</title>
+<style>:root{color-scheme:light dark}body{font:14px monospace;margin:16px}td,th{padding:4px 10px;text-align:right}</style>
+<p>Auto level: <select id="l"><option>off<option>cards<option>auto</select></p>
+<h3>Hot coins (1h)</h3><table id="h"></table><h3>Market data (latest 5m)</h3><pre id="m"></pre><h3>Why not traded</h3><pre id="f"></pre>
+<script>
+const get=u=>fetch(u).then(r=>r.json());
+async function load(){
+  const h=await get('/api/market/hot'), f=await get('/api/auto/funnel');
+  document.getElementById('h').innerHTML='<tr><th>Coin<th>State<th>Score<th>Move<th>24h %<th>Buy %<th>Sell %</tr>'+(h.data||[]).map(c=>`<tr><td>${c.symbol}<td>${c.state}<td>${c.score}<td>${c.side}<td>${c.change24h}<td>${c.buyPct}<td>${c.sellPct}</tr>`).join('');
+  const m=await Promise.all(['BTCUSDT','ETHUSDT','SOLUSDT'].map(s=>get('/api/market/metrics?symbol='+s)));
+  document.getElementById('m').textContent=m.map(x=>x.symbol+' '+JSON.stringify(x.rows[x.rows.length-1]||'no data yet')).join('\n');
+  document.getElementById('f').textContent=JSON.stringify(f.counts||f,null,2);
+}
+const l=document.getElementById('l');
+get('/api/auto/status').then(s=>l.value=s.level);
+l.onchange=()=>fetch('/api/auto/level',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({level:l.value})}).then(r=>r.json()).then(s=>l.value=s.level);
+load();setInterval(load,60000);
+</script>

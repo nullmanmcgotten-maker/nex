@@ -33,6 +33,8 @@ pub fn router(engine: Arc<Engine>, secret: String, manual_secret: String) -> Rou
         .route("/kill", post(kill))
         .route("/close", post(close))
         .route("/resume", post(resume))
+        .route("/trades/{id}/close", post(close_trade))
+        .route("/trades/{id}/stop", post(move_stop))
         .route("/modes", get(get_modes).post(set_mode))
         .with_state(state)
 }
@@ -155,7 +157,16 @@ async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
         return unauthorized();
     }
     match state.engine.status() {
-        Ok(st) => (StatusCode::OK, Json(st)).into_response(),
+        Ok(st) => {
+            let mut body = serde_json::to_value(&st).unwrap_or_else(|_| serde_json::json!({}));
+            if let Ok(acct) = state.engine.venue.account().await {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("equity".into(), serde_json::json!(acct.equity.normalize().to_string()));
+                    obj.insert("account_currency".into(), serde_json::json!(acct.account_currency));
+                }
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => err_response(e),
     }
 }
@@ -211,6 +222,58 @@ async fn resume(State(state): State<ApiState>, headers: HeaderMap, body: Option<
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "owner resumed".into());
     match state.engine.resume(&reason).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TradeCloseBody {
+    #[serde(default)]
+    percent: Option<f64>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TradeStopBody {
+    price: String,
+    reason: Option<String>,
+}
+
+async fn close_trade(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<TradeCloseBody>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let percent = body.percent.unwrap_or(100.0);
+    let reason = body.reason.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "manual close".into());
+    match state.engine.close_trade(&id, percent, &reason).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn move_stop(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<TradeStopBody>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let price = match body.price.trim().parse::<rust_decimal::Decimal>() {
+        Ok(p) => p,
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "price must be a decimal string" }))).into_response();
+        }
+    };
+    let reason = body.reason.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "manual stop".into());
+    match state.engine.manual_move_stop(&id, price, &reason).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(e) => err_response(e),
     }

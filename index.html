@@ -28,6 +28,9 @@
     <div id="authWidget" style="display:flex;align-items:center;gap:8px;margin-left:10px;font-family:var(--mono);font-size:11px;"></div>
   </div>
 </header>
+<div class="nexus-header-status" id="nexusHeaderStatus" role="status" aria-live="polite" aria-label="Trading engine and auto-trade status">
+  <span class="status-pill">LOADING ENGINE…</span>
+</div>
 <div id="authModalBackdrop" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;align-items:center;justify-content:center;">
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:24px;width:320px;font-family:var(--mono);">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
@@ -79,12 +82,17 @@
   <button class="nav-tab" data-group="overview" data-tab="watchlist">👁 Watchlist</button>
   <button class="nav-tab" data-group="overview" data-tab="journal">📋 Journal</button>
   <button class="nav-tab" data-group="overview" data-tab="pnlcal">📅 P&L Calendar</button>
+  <button class="nav-tab" data-group="overview" data-tab="performance">📈 Performance</button>
 
   <button class="nav-tab" data-group="markets" data-tab="markets">🌍 Markets</button>
   <button class="nav-tab" data-group="markets" data-tab="heatmap">🌡️ Heatmap</button>
   <button class="nav-tab" data-group="markets" data-tab="screener">⚡ Screener</button>
   <button class="nav-tab" data-group="markets" data-tab="trending" data-env-only="crypto">🔥 Trending</button>
   <button class="nav-tab" data-group="markets" data-tab="dexscreen" data-env-only="crypto">🔎 DEX Screener</button>
+  <button class="nav-tab" data-group="markets" data-tab="hotcoins" data-env-only="crypto">🔥 Hot Coins</button>
+  <button class="nav-tab" data-group="markets" data-tab="marketdata" data-env-only="crypto">📈 Market Data</button>
+  <button class="nav-tab" data-group="markets" data-tab="orderflow" data-env-only="crypto">🌊 Order Flow</button>
+  <button class="nav-tab" data-group="markets" data-tab="coin" data-env-only="crypto">🪙 Coin</button>
 
   <button class="nav-tab" data-group="trade" data-tab="cockpit">🎯 Trade Cockpit</button>
   <button class="nav-tab" data-group="trade" data-tab="tradesignals" data-env-only="crypto">📡 Trade Signals</button>
@@ -93,6 +101,8 @@
   <button class="nav-tab" data-group="trade" data-tab="lab">🧪 Strategy Lab</button>
   <button class="nav-tab" data-group="trade" data-tab="alpha" data-env-only="crypto">💰 Alpha Feeds</button>
   <button class="nav-tab" data-group="trade" data-tab="orderbook" data-env-only="crypto">📖 Order Book</button>
+  <button class="nav-tab" data-group="trade" data-tab="autotrade">🤖 Auto Trade</button>
+  <button class="nav-tab" data-group="trade" data-tab="positions">📂 Positions</button>
 
   <button class="nav-tab" data-group="charts" data-tab="charts">🕯 Charts &amp; TA</button>
   <button class="nav-tab" data-group="charts" data-tab="tvcharts">📺 TradingView Charts</button>
@@ -110,6 +120,7 @@
   <button class="nav-tab" data-group="tools" data-tab="expert">🧠 Expert Tools</button>
   <button class="nav-tab" data-group="tools" data-tab="themes">🎨 Themes</button>
   <button class="nav-tab" data-group="tools" data-tab="settings">⚙️ Settings</button>
+  <button class="nav-tab" data-group="tools" data-tab="health">🩺 Health</button>
 </nav>
 
 <div class="tab-container" id="mainContent" tabindex="-1">
@@ -866,6 +877,31 @@
     </div>
   </div>
   <div id="trendingPanel"></div>
+
+<!-- ── AUTO TRADE ───────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-autotrade"></div>
+
+<!-- ── POSITIONS ────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-positions"></div>
+
+<!-- ── HOT COINS ────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-hotcoins"></div>
+
+<!-- ── MARKET DATA ──────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-marketdata"></div>
+
+<!-- ── ORDER FLOW ───────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-orderflow"></div>
+
+<!-- ── COIN ─────────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-coin"></div>
+
+<!-- ── PERFORMANCE ──────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-performance"></div>
+
+<!-- ── HEALTH ───────────────────────────────────────────────────────────────── -->
+<div class="tab-panel" id="tab-health"></div>
+
 </div>
 
 <!-- ── SETTINGS (key vault, sources, health) ───────────────────────────────── -->
@@ -1038,6 +1074,7 @@
 <script src="src/trending.js"></script>
 <script src="src/analytics.js"></script>
 <script src="src/settings.js"></script>
+<script src="src/tradingConsole.js"></script>
 <script src="src/main.js"></script>
 <script>if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});</script>
 </body>

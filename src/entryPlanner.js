@@ -241,7 +241,10 @@ function propose(signal, candles, settings = {}) {
   if (step > 0) qty = floorStep(qty, step);
   const qtyDp = optNum(cfg.qtyPrecision) != null ? optNum(cfg.qtyPrecision) : (step > 0 ? decimalsOfStep(step) : 6);
   qty = round(qty, qtyDp);
-  if (!(qty > 0)) return fail('size_below_minimum', 'position size rounds to zero');
+  const needed = Math.max(Number(cfg.minNotional) || 0, Math.max(Number(cfg.minQty) || 0, step > 0 ? step : 0) * entry);
+  if (!(qty > 0) || (Number(cfg.minQty) > 0 && qty < Number(cfg.minQty))) {
+    return fail('size_below_minimum', `this coin needs at least ${round(needed, 2)} USDT; current risk/cap settings allow less`);
+  }
   const positionValue = qty * entry;
   const minNotional = Number(cfg.minNotional) || 0;
   if (minNotional > 0 && positionValue < minNotional) return fail('size_below_minimum', `position value ${round(positionValue, 2)} is below venue minimum ${minNotional}`);
@@ -419,7 +422,7 @@ function replanFromContext(plan, p, settings, trail) {
   let maxNotional = equity * leverage;
   if (cfg.maxPositionUsd != null && Number(cfg.maxPositionUsd) > 0) maxNotional = Math.min(maxNotional, Number(cfg.maxPositionUsd));
   if (maxNotional > 0) qty = Math.min(qty, maxNotional / entryPrice);
-  const step = Number(p.stepSize != null ? p.stepSize : (settings.stepSize != null ? settings.stepSize : cfg.stepSize));
+  const step = Number(p.stepSize ?? plan.stepSize ?? cfg.stepSize);
   if (step > 0) qty = floorStep(qty, step);
   const qtyDp = optNum(cfg.qtyPrecision) != null ? optNum(cfg.qtyPrecision) : (step > 0 ? decimalsOfStep(step) : 6);
   qty = round(qty, qtyDp);
@@ -465,7 +468,8 @@ function replanFromContext(plan, p, settings, trail) {
       roundTripCostPct: round((feeRate + slipRate) * 200, 4),
       feeRate,
       slippageRate: slipRate,
-      minNotional: Number(cfg.minNotional) || 0,
+      minNotional: Number(cfg.minNotional) || Number(plan.minNotional) || 0,
+      stepSize: plan.stepSize || null,
       warnings,
     },
   };

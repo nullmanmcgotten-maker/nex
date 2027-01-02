@@ -5,7 +5,8 @@
 //
 // State machine ownership (shared record):
 //   NEW/BLOCKED -> CARD -> APPROVED|REJECTED|EXPIRED -> SENT -> PROTECTED -> TP1 -> TP2 -> CLOSED
-const { escHtml, fmt, gradeRank, parseCommand, isOwner, planCardHtml } = require('./lib/util');
+const { escHtml, fmt, parseCommand, isOwner, planCardHtml } = require('./lib/util');
+const { findClash, comparePriority } = require('../../src/signalClash');
 
 const AUTOTRADE_SOURCES = ['signal-scanner', 'pattern-scanner'];
 const ACTIVE_TRADE_STATES = new Set(['APPROVED', 'SENT', 'PROTECTED', 'TP1', 'TP2']);
@@ -420,44 +421,43 @@ function createAgent2({ nexus, bot, cfg, botUsername = '', now = Date.now, log =
       }
       return;
     }
-    const openSymbols = new Set((status.open_positions || []).map(p => String(p.symbol || '').toUpperCase()));
-    for (const rec of records || []) {
-      if (rec && rec.kind === 'signal' && OPEN_STATES.has(rec.state) && rec.symbol) openSymbols.add(String(rec.symbol).toUpperCase());
-    }
-    // Open trade on the coin skips with a reason.
+    const openSymbols = (status.open_positions || []).map(p => String(p.symbol || '').toUpperCase());
+    const blockedIds = new Set();
+    // Same shared rules as the server autoTrader path for scanner/pattern
+    // signals: muted coin, open trade on the coin, opposing signal/card.
     for (const rec of pending) {
-      if (openSymbols.has(String(rec.symbol || '').toUpperCase())) {
-        await advance(rec, 'SKIPPED', { reason: `open trade already on ${rec.symbol}` });
+      const clash = findClash({
+        id: rec.id,
+        symbol: rec.symbol,
+        side: rec.side,
+        settings: st,
+        records,
+        openSymbols,
+        now: t,
+      });
+      if (clash.ok) continue;
+      if (clash.action === 'skipped') {
+        const out = await advance(rec, 'SKIPPED', { reason: clash.reason });
+        if (out && out.record) Object.assign(rec, out.record);
+      } else if (clash.action === 'blocked') {
+        if (rec.state === 'NEW') {
+          const out = await advance(rec, 'BLOCKED', { reason: clash.reason });
+          if (out && out.record) Object.assign(rec, out.record);
+        }
+        for (const otherId of clash.blockOpposing || []) {
+          const other = records.find(r => r && String(r.id) === String(otherId));
+          if (other && other.state === 'NEW') {
+            const out = await advance(other, 'BLOCKED', { reason: clash.reason });
+            if (out && out.record) Object.assign(other, out.record);
+          }
+        }
       }
+      blockedIds.add(rec.id);
     }
-    pending = pending.filter(r => openSymbols.has(String(r.symbol || '').toUpperCase()) === false);
-    if (!pending.length) return;
-    // Opposing long/short on the same coin blocks both until one expires. Other
-    // coins continue independently; a blocked pair never stalls the whole queue.
-    const opposed = new Set();
-    for (const rec of pending) {
-      const other = pending.find(x => x.id !== rec.id && x.symbol === rec.symbol && x.side !== rec.side);
-      if (!other) continue;
-      const reason = `opposing ${rec.side.toUpperCase()}/${other.side.toUpperCase()} signal on ${rec.symbol} — both blocked until one expires`;
-      if (rec.state === 'NEW') await advance(rec, 'BLOCKED', { reason });
-      if (other.state === 'NEW') await advance(other, 'BLOCKED', { reason });
-      opposed.add(rec.id); opposed.add(other.id);
-    }
-    pending = pending.filter(r => !opposed.has(r.id));
-    // Also block a new signal if an opposite unapproved card exists for the coin.
-    const cards = (records || []).filter(r => r && r.kind === 'signal' && r.state === 'CARD');
-    for (const rec of pending) {
-      const oppCard = cards.find(c => c.symbol === rec.symbol && c.side !== rec.side);
-      if (oppCard) {
-        if (rec.state === 'NEW') await advance(rec, 'BLOCKED', { reason: `opposing CARD (${oppCard.side.toUpperCase()}) on ${rec.symbol} until it expires/rejects` });
-      }
-    }
-    pending = pending.filter(r => !(cards || []).some(c => c.symbol === r.symbol && c.side !== r.side));
+    pending = pending.filter(r => !blockedIds.has(r.id));
     if (!pending.length) return;
     // Simultaneous signals: highest grade, then highest volume jump, then earliest.
-    pending.sort((a, b) => gradeRank(b.grade) - gradeRank(a.grade)
-      || (Number(b.volumeJump) || 0) - (Number(a.volumeJump) || 0)
-      || (a.createdAt || 0) - (b.createdAt || 0));
+    pending.sort(comparePriority);
     const rec = pending[0];
     await createCardFromRecord(rec, engine, st);
   }

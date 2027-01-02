@@ -136,13 +136,20 @@ async fn run() -> Result<(), String> {
     let ledger = Arc::new(Ledger::open(Path::new(&cfg.db_path)).map_err(|e| format!("open ledger {}: {e}", cfg.db_path))?);
 
     let leverage = cfg.risk.max_leverage.to_u32().unwrap_or(2).clamp(1, 20);
+    let mut binance_venue: Option<Arc<BinanceVenue>> = None;
     let venue: Arc<dyn Venue> = match cfg.venue.as_str() {
         "binance-perp" => {
             let testnet = cfg.mode != "mainnet";
             if std::env::var("NEXUS_BINANCE_KEY").unwrap_or_default().is_empty() {
                 tracing::warn!("NEXUS_BINANCE_KEY / NEXUS_BINANCE_SECRET not set: signed calls will be rejected until they are provided");
             }
-            Arc::new(BinanceVenue::from_env(testnet, leverage))
+            let binance = Arc::new(BinanceVenue::from_env(testnet, leverage));
+            if let Err(e) = binance.preflight().await {
+                tracing::error!("startup check failed: {e}");
+                std::process::exit(1);
+            }
+            binance_venue = Some(binance.clone());
+            binance
         }
         "oanda" => {
             let practice = cfg.mode != "live";
@@ -241,6 +248,17 @@ async fn run() -> Result<(), String> {
                 }
             }
         });
+    }
+
+    // Binance user-data stream (/private): immediate reconcile on fills/stop triggers.
+    if cfg.user_stream_enabled {
+        if let Some(b) = binance_venue.clone() {
+            if std::env::var("NEXUS_BINANCE_KEY").unwrap_or_default().is_empty() {
+                tracing::warn!("user data stream skipped: no API key configured");
+            } else {
+                market::spawn_binance_user_stream(b, engine.clone());
+            }
+        }
     }
 
     // Phase 6: Binance kline WebSocket + backfill + in-memory closed-candle window.

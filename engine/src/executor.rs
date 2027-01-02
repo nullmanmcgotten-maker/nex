@@ -214,6 +214,7 @@ pub struct StatusResponse {
     pub trades: Vec<Trade>,
     pub modes: Vec<ModeRow>,
     pub audit: Vec<crate::ledger::AuditRow>,
+    pub recent_fills: Vec<crate::ledger::FillRow>,
     pub now: i64,
 }
 
@@ -226,6 +227,8 @@ pub struct Engine {
     /// concurrent signals cannot both pass the position/exposure limits before either
     /// one is recorded on the exchange.
     pub trade_lock: tokio::sync::Mutex<()>,
+    /// Serializes reconciler passes (timer + user-data stream).
+    pub reconcile_lock: tokio::sync::Mutex<()>,
     /// Entries currently inside the `place_entry` network call in this process. The
     /// reconciler must not treat a not-yet-visible in-flight order as missing/failed.
     in_flight: StdMutex<HashSet<String>>,
@@ -249,6 +252,7 @@ impl Engine {
             config,
             halted: AtomicBool::new(halted),
             trade_lock: tokio::sync::Mutex::new(()),
+            reconcile_lock: tokio::sync::Mutex::new(()),
             in_flight: StdMutex::new(HashSet::new()),
         }
     }
@@ -349,6 +353,8 @@ impl Engine {
                 min_notional: rules.min_notional,
                 max_leverage: rules.max_leverage,
                 conversion_rate: rules.conversion_rate,
+                price_as_of_ms: rules.price_as_of_ms,
+                last_candle_close_ms: rules.last_candle_close_ms,
             },
             now_ms: now,
         })
@@ -376,6 +382,16 @@ impl Engine {
             .map_err(|e| RejectReason::VenueError(e.to_string()))?;
         let cfg = self.risk_config_for(mode);
         let approved = risk::check(signal, &acct, &cfg)?;
+        let past: Vec<crate::limits::Past> = self
+            .ledger
+            .list()
+            .map_err(|e| RejectReason::VenueError(format!("ledger: {e}")))?
+            .iter()
+            .filter(|t| t.id != signal.id)
+            .map(crate::limits::Past::from)
+            .collect();
+        crate::limits::check(&past, &signal.symbol, approved.risk_usd, acct.equity, now, &cfg)
+            .map_err(|code| RejectReason::PortfolioLimit(code.into()))?;
         Ok((approved, acct))
     }
 
@@ -523,6 +539,23 @@ impl Engine {
             _ => {}
         }
 
+        if self.config.opposite_signal_exit {
+            let open = self.ledger.by_status(&[
+                TradeStatus::Protected,
+                TradeStatus::Tp1Done,
+                TradeStatus::Tp2Done,
+            ])?;
+            for t in open.iter().filter(|t| t.symbol == signal.symbol && t.side != signal.side) {
+                let mut tmp = crate::reconcile::ReconcileReport::default();
+                let _ = self
+                    .close_open_symbol(
+                        &t.symbol,
+                        &format!("opposite signal exit (new {} on {})", signal.source, signal.symbol),
+                        &mut tmp,
+                    )
+                    .await;
+            }
+        }
         match self.evaluate_gate(&signal, mode, now).await {
             Err(rej) => {
                 let reason = format!("{}: {}", rej.code(), rej.message());
@@ -681,7 +714,29 @@ impl Engine {
         placed: Result<crate::venue::Fill, crate::venue::VenueError>,
     ) -> Result<Trade, EngineError> {
         match placed {
-            Ok(fill) => {
+            Ok(mut fill) => {
+                // Partly filled: cancel the rest and confirm the final size before protecting,
+                // so no later fill can arrive without a stop.
+                if fill.filled_qty > Decimal::ZERO && fill.status == crate::venue::VenueOrderStatus::PartiallyFilled {
+                    let cid = trade.entry_client_id();
+                    let mut confirmed = false;
+                    for _ in 0..3 {
+                        let _ = self.venue.cancel_order(&cid).await;
+                        if let Ok(Some(o)) = self.venue.find_order(&cid).await {
+                            if o.status.is_terminal_failure() || o.status == crate::venue::VenueOrderStatus::Filled {
+                                fill.filled_qty = o.filled_qty;
+                                fill.avg_price = o.avg_price;
+                                confirmed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !confirmed {
+                        // Leave it to the reconciler, which cancels remainders of UNKNOWN rows.
+                        self.ledger.transition(id, &[TradeStatus::Sending], TradeStatus::Unknown, Some("partial fill: cancel not confirmed"), now_ms(), &[])?;
+                        return self.ledger.get(id)?.ok_or_else(|| EngineError::Internal("lost trade".into()));
+                    }
+                }
                 if fill.filled_qty > Decimal::ZERO {
                     let now = now_ms();
                     let filled_qty = fill.filled_qty.normalize().to_string();
@@ -698,6 +753,16 @@ impl Engine {
                             ("fill_at", Some(now.to_string())),
                         ],
                     )?;
+                    let _ = self.ledger.record_fill(
+                        id,
+                        &trade.entry_client_id(),
+                        "entry",
+                        avg,
+                        fill.filled_qty,
+                        Decimal::ZERO,
+                        Decimal::ZERO,
+                        now,
+                    );
                     self.protect(id).await
                 } else {
                     let now = now_ms();
@@ -1052,6 +1117,7 @@ impl Engine {
             trades,
             modes,
             audit: self.ledger.recent_audit(100)?,
+            recent_fills: self.ledger.recent_fills(100)?,
             now: now_ms(),
         })
     }
@@ -1392,6 +1458,7 @@ mod tests {
         e.config.risk.max_open = 3;
         e.config.risk.max_same_direction = 3;
         e.config.risk.max_total_exposure_usd = dec("5000");
+        e.config.risk.max_total_risk_pct = dec("5");
         e.ledger.mode_set("telegram:-100", Mode::ApproveEach, "test", now_ms()).unwrap();
         let mut s = signal("s-approve", "telegram:-100");
         s.expires_at = now_ms() + 60_000;

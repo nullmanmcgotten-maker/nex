@@ -61,7 +61,8 @@ function hubSignalToRecord(sig, { muted, now, reason, state }) {
 
 function signalText(rec) {
   const isNew = rec.state === 'NEW';
-  const icon = isNew ? '🆕' : '⏭';
+  const blocked = rec.state === 'BLOCKED';
+  const icon = isNew ? '🆕' : blocked ? '⛔' : '⏭';
   const side = String(rec.side || '').toUpperCase();
   const lines = [
     `${icon} <b>${escHtml(rec.symbol)} · ${escHtml(side)}</b>${rec.timeframe ? ` · ${escHtml(rec.timeframe)}` : ''}`,
@@ -75,7 +76,8 @@ function signalText(rec) {
   }
   if (rec.targets && rec.targets.length) lines.push(`Targets: ${rec.targets.slice(0, 3).map(t => fmt(t)).join(' / ')}`);
   if (rec.reasons && rec.reasons.length) lines.push(rec.reasons.slice(0, 5).map(r => `• ${escHtml(r)}`).join('\n'));
-  if (!isNew && rec.reason) lines.push(`<b>SKIPPED:</b> ${escHtml(rec.reason)}`);
+  if (blocked && rec.reason) lines.push(`<b>BLOCKED:</b> ${escHtml(rec.reason)}`);
+  else if (!isNew && rec.reason) lines.push(`<b>SKIPPED:</b> ${escHtml(rec.reason)}`);
   if (isNew) lines.push('Waiting for Executor — one signal is processed at a time.');
   lines.push(`<i>id: ${escHtml(rec.id)}</i>`);
   return lines.join('\n');
@@ -114,7 +116,7 @@ function createAgent1({ nexus, bot, cfg, botUsername = '', now = Date.now, log =
     try {
       const msg = await bot.send(chatId, `${note ? escHtml(note) + '\n' : ''}${signalText(rec)}`, {
         ...topicExtra(cfg, 'agent1'),
-        reply_markup: rec.state === 'NEW' || rec.state === 'SKIPPED' ? signalButtons(rec) : undefined,
+        reply_markup: rec.state === 'NEW' || rec.state === 'SKIPPED' || rec.state === 'BLOCKED' ? signalButtons(rec) : undefined,
       });
       const post = { messageId: msg && msg.message_id, chatId, topicId: topicFor(cfg, 'agent1') || null, at: now() };
       await nexus.annotateRecord(actor, rec.id, { signalPost: post });
@@ -158,7 +160,7 @@ function createAgent1({ nexus, bot, cfg, botUsername = '', now = Date.now, log =
           known.add(String(sig.id));
           if (made.created) created++;
           const record = made.record;
-          if (record && !(record.signalPost && record.signalPost.messageId != null) && record.state !== 'BLOCKED') {
+          if (record && !(record.signalPost && record.signalPost.messageId != null)) {
             const post = await postRecord(record);
             if (post) posted++;
           }
@@ -167,7 +169,7 @@ function createAgent1({ nexus, bot, cfg, botUsername = '', now = Date.now, log =
         }
       }
       // Retry any recent unposted NEW/SKIPPED records (e.g. Telegram outage/restart).
-      const pending = await nexus.agentRecords({ kind: 'signal', states: 'NEW,SKIPPED', limit: 200 });
+      const pending = await nexus.agentRecords({ kind: 'signal', states: 'NEW,SKIPPED,BLOCKED', limit: 200 });
       if (pending && pending.ok) {
         for (const rec of pending.records || []) {
           if (rec.signalPost && rec.signalPost.messageId != null) continue;
