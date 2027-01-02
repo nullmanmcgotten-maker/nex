@@ -325,6 +325,18 @@ impl Engine {
             ],
         )?;
         if ok {
+            if avg > Decimal::ZERO && ord.filled_qty > Decimal::ZERO {
+                let _ = self.ledger.record_fill(
+                    &trade.id,
+                    &exit_order_id(ord),
+                    "entry",
+                    avg,
+                    ord.filled_qty,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    now,
+                );
+            }
             report.filled += 1;
             if self.is_halted() {
                 self.close_open_symbol(&trade.symbol, "reconcile: kill active; in-flight entry closed", report).await?;
@@ -392,18 +404,25 @@ impl Engine {
                 }
             }
             let now = now_ms();
-            let mut fields: Vec<(&str, Option<String>)> = vec![("closed_at", Some(now.to_string()))];
-            if fill_order.avg_price > Decimal::ZERO {
-                fields.push(("exit_price", Some(fill_order.avg_price.normalize().to_string())));
-            }
+            let fallback_price = if fill_order.avg_price <= Decimal::ZERO {
+                self.venue
+                    .rules(&trade.symbol)
+                    .await
+                    .ok()
+                    .map(|r| r.last_price)
+                    .filter(|p| *p > Decimal::ZERO)
+            } else {
+                None
+            };
             let reason = format!("reconcile: {} filled", which);
-            if self.ledger.transition(
-                &trade.id,
-                &[TradeStatus::Protected],
-                TradeStatus::Closed,
-                Some(&reason),
+            if self.transition_close(
+                trade,
+                remaining_qty(trade),
+                Some(fill_order),
+                fallback_price,
+                &reason,
                 now,
-                &fields,
+                &[TradeStatus::Protected],
             )? {
                 report.closed += 1;
             }
@@ -442,17 +461,18 @@ impl Engine {
                 Err(pe) => {
                     let now = now_ms();
                     match self.venue.close(&trade.symbol).await {
-                        Ok(()) => {
+                        Ok(close_order) => {
                             let reason = format!(
                                 "reconcile: stop missing and re-protect failed ({pe}); position closed"
                             );
-                            if self.ledger.transition(
-                                &trade.id,
-                                &[TradeStatus::Protected],
-                                TradeStatus::Closed,
-                                Some(&reason),
+                            if self.transition_close(
+                                trade,
+                                remaining_qty(trade),
+                                close_order.as_ref(),
+                                None,
+                                &reason,
                                 now,
-                                &[("closed_at", Some(now.to_string()))],
+                                &[TradeStatus::Protected],
                             )? {
                                 report.closed += 1;
                             }
@@ -599,6 +619,18 @@ impl Engine {
                 ],
             )?;
             if ok {
+                if px > Decimal::ZERO && tp1_qty > Decimal::ZERO {
+                    let _ = self.ledger.record_fill(
+                        &trade.id,
+                        &exit_order_id(fill),
+                        "exit",
+                        px,
+                        tp1_qty,
+                        Decimal::ZERO,
+                        Decimal::ZERO,
+                        now,
+                    );
+                }
                 let after = self.ledger.get(&trade.id)?.unwrap();
                 let remaining = (total - tp1_qty).normalize();
                 self.ensure_tiered_stop(
@@ -633,6 +665,18 @@ impl Engine {
                 ],
             )?;
             if ok {
+                if px > Decimal::ZERO && tp2_qty > Decimal::ZERO {
+                    let _ = self.ledger.record_fill(
+                        &trade.id,
+                        &exit_order_id(fill),
+                        "exit",
+                        px,
+                        tp2_qty,
+                        Decimal::ZERO,
+                        Decimal::ZERO,
+                        now,
+                    );
+                }
                 let after = self.ledger.get(&trade.id)?.unwrap();
                 self.start_runner_trail(&after, px, report).await?;
             }
@@ -706,6 +750,18 @@ impl Engine {
                 ],
             )?;
             if ok {
+                if px > Decimal::ZERO && tp2_qty > Decimal::ZERO {
+                    let _ = self.ledger.record_fill(
+                        &trade.id,
+                        &exit_order_id(fill),
+                        "exit",
+                        px,
+                        tp2_qty,
+                        Decimal::ZERO,
+                        Decimal::ZERO,
+                        now,
+                    );
+                }
                 let after = self.ledger.get(&trade.id)?.unwrap();
                 self.start_runner_trail(&after, px, report).await?;
             }
@@ -877,15 +933,16 @@ impl Engine {
                 // No live stop and placement was definitively refused: close the position.
                 let now = now_ms();
                 match self.venue.close(&trade.symbol).await {
-                    Ok(()) => {
+                    Ok(close_order) => {
                         let why = format!("reconcile: stop missing and re-protect failed ({pe}); position closed");
-                        if self.ledger.transition(
-                            &trade.id,
-                            &[trade.status],
-                            TradeStatus::Closed,
-                            Some(&why),
+                        if self.transition_close(
+                            trade,
+                            remaining_qty(trade),
+                            close_order.as_ref(),
+                            None,
+                            &why,
                             now,
-                            &[("closed_at", Some(now.to_string()))],
+                            &[trade.status],
                         )? {
                             report.closed += 1;
                         }
@@ -1021,9 +1078,72 @@ impl Engine {
                 ("realized_pnl", Some(pnl.normalize().to_string())),
             ],
         )? {
+            if px > Decimal::ZERO && exit_qty > Decimal::ZERO {
+                let _ = self.ledger.record_fill(
+                    &trade.id,
+                    &exit_order_id(stop_fill),
+                    "exit",
+                    px,
+                    exit_qty,
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    now,
+                );
+            }
             report.closed += 1;
         }
         Ok(())
+    }
+
+    pub(crate) fn transition_close(
+        &self,
+        trade: &crate::ledger::Trade,
+        exit_qty: Decimal,
+        close_order: Option<&crate::venue::VenueOrder>,
+        fallback_price: Option<Decimal>,
+        reason: &str,
+        now: i64,
+        expected: &[TradeStatus],
+    ) -> Result<bool, EngineError> {
+        let px = close_order
+            .map(|o| o.avg_price)
+            .filter(|p| *p > Decimal::ZERO)
+            .or(fallback_price)
+            .or(trade.exit_price)
+            .unwrap_or(Decimal::ZERO);
+        let pnl = close_pnl(trade, exit_qty, px);
+        let mut fields: Vec<(&str, Option<String>)> = vec![("closed_at", Some(now.to_string()))];
+        if px > Decimal::ZERO {
+            fields.push(("exit_price", Some(px.normalize().to_string())));
+        }
+        if let Some(pnl) = pnl {
+            fields.push(("realized_pnl", Some(pnl.normalize().to_string())));
+        }
+        let ok = self.ledger.transition(
+            &trade.id,
+            expected,
+            TradeStatus::Closed,
+            Some(reason),
+            now,
+            &fields,
+        )?;
+        if ok {
+            if let Some(order) = close_order {
+                if px > Decimal::ZERO && exit_qty > Decimal::ZERO {
+                    let _ = self.ledger.record_fill(
+                        &trade.id,
+                        &exit_order_id(order),
+                        "exit",
+                        px,
+                        exit_qty,
+                        Decimal::ZERO,
+                        Decimal::ZERO,
+                        now,
+                    );
+                }
+            }
+        }
+        Ok(ok)
     }
 
     pub(crate) async fn close_open_symbol(
@@ -1037,19 +1157,27 @@ impl Engine {
         if matching.is_empty() {
             return Ok(());
         }
+        let fallback_price = self
+            .venue
+            .rules(symbol)
+            .await
+            .ok()
+            .map(|r| r.last_price)
+            .filter(|p| *p > Decimal::ZERO);
         match self.venue.close(symbol).await {
-            Ok(()) => {
+            Ok(close_order) => {
                 let now = now_ms();
                 for t in matching {
-                    let ok = self.ledger.transition(
-                        &t.id,
-                        &[t.status],
-                        TradeStatus::Closed,
-                        Some(reason),
+                    let exit_qty = remaining_qty(&t);
+                    if self.transition_close(
+                        &t,
+                        exit_qty,
+                        close_order.as_ref(),
+                        fallback_price,
+                        reason,
                         now,
-                        &[("closed_at", Some(now.to_string()))],
-                    )?;
-                    if ok {
+                        &[t.status],
+                    )? {
                         report.closed += 1;
                     }
                 }
@@ -1129,15 +1257,20 @@ impl Engine {
                 error: None,
             });
         }
-        let px = rules.as_ref().map(|r| r.last_price).filter(|p| *p > Decimal::ZERO)
-            .or(trade.avg_fill_price)
-            .unwrap_or(Decimal::ZERO);
+        let fallback_px = rules.as_ref().map(|r| r.last_price).filter(|p| *p > Decimal::ZERO);
         // Close the exchange position first; protection is only cancelled once the
         // reduction is confirmed so the remainder is never left naked.
-        self.venue
+        let close_order = self
+            .venue
             .close_partial(&trade.symbol, trade.side, qty)
             .await
             .map_err(|e| EngineError::Conflict(format!("partial close rejected: {e}")))?;
+        let px = close_order
+            .as_ref()
+            .map(|o| o.avg_price)
+            .filter(|p| *p > Decimal::ZERO)
+            .or(fallback_px)
+            .unwrap_or(Decimal::ZERO);
         let cancel_ids = vec![
             trade.stop_client_id(),
             trade.tp1_client_id(),
@@ -1149,10 +1282,12 @@ impl Engine {
             let _ = self.venue.cancel_order(&cid).await;
         }
         let remaining_after = (remaining - qty).normalize();
-        let realized = pnl_add(&trade, qty, px);
+        let realized = close_pnl(&trade, qty, px).unwrap_or_else(|| trade.realized_pnl.unwrap_or(Decimal::ZERO));
         let mut exit = trade.exit.clone();
-        exit.stop_client_id = None;
-        exit.stop_seq = 0;
+        // Keep the previous generation until protect() has persisted a fresh one.
+        // This makes ambiguous retries idempotent and prevents cancelled algo ids
+        // from being submitted again after a confirmed partial close.
+        exit.protection_pending = false;
         exit.stop_qty = None;
         exit.orphan_stops.clear();
         exit.tp1_qty = None;
@@ -1181,16 +1316,22 @@ impl Engine {
         if !ok {
             return Err(EngineError::Conflict("trade changed while closing".into()));
         }
-        let _ = self.ledger.record_fill(
-            id,
-            &format!("manual-close-{now}"),
-            "partial_close",
-            px,
-            qty,
-            Decimal::ZERO,
-            Decimal::ZERO,
-            now,
-        );
+        if px > Decimal::ZERO {
+            let fill_id = close_order
+                .as_ref()
+                .map(exit_order_id)
+                .unwrap_or_else(|| format!("manual-close-{now}"));
+            let _ = self.ledger.record_fill(
+                id,
+                &fill_id,
+                "partial_close",
+                px,
+                qty,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                now,
+            );
+        }
         // Re-establish stop and targets for the remaining size.
         let after = match self.protect(id).await {
             Ok(t) => t,
@@ -1252,7 +1393,91 @@ impl Engine {
         })
     }
 
+    /// Resolve an order id for ledger rows written before order ids were captured.
+    /// Positive mappings are cached in meta; a short negative cache prevents an
+    /// unrelated exchange fill from causing order lookups on every reconciler pass.
+    async fn resolve_execution_order(
+        &self,
+        symbol: &str,
+        order_id: &str,
+        trades: &[crate::ledger::Trade],
+        owners: &mut BTreeMap<String, String>,
+        ambiguous: &mut BTreeSet<String>,
+    ) -> Result<Option<String>, EngineError> {
+        if order_id.is_empty() || ambiguous.contains(order_id) {
+            return Ok(None);
+        }
+        if let Some(trade_id) = owners.get(order_id) {
+            return Ok(Some(trade_id.clone()));
+        }
+        let key = format!("fill_order:{order_id}");
+        if let Some(trade_id) = self.ledger.meta_get(&key)? {
+            if !trade_id.is_empty() {
+                add_order_owner(owners, ambiguous, order_id, &trade_id);
+                return Ok(Some(trade_id));
+            }
+        }
+        let miss_key = format!("fill_order_miss:{order_id}");
+        let recently_missed = self
+            .ledger
+            .meta_get(&miss_key)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .map(|ts| now_ms().saturating_sub(ts) < 60_000)
+            .unwrap_or(false);
+        if recently_missed {
+            return Ok(None);
+        }
+
+        let mut lookup_failed = false;
+        for t in trades.iter().filter(|t| t.symbol == symbol) {
+            let mut client_ids = vec![
+                t.entry_client_id(),
+                t.stop_client_id(),
+                t.tp_client_id(),
+                t.tp1_client_id(),
+                t.tp2_client_id(),
+            ];
+            client_ids.extend(t.exit.orphan_stops.iter().cloned());
+            client_ids.sort();
+            client_ids.dedup();
+            for cid in client_ids {
+                self.venue.remember_symbol(&cid, &t.symbol);
+                match self.venue.find_order(&cid).await {
+                    Ok(Some(order)) => {
+                        if order.filled_qty <= Decimal::ZERO
+                            && !matches!(
+                                order.status,
+                                crate::venue::VenueOrderStatus::Filled
+                                    | crate::venue::VenueOrderStatus::PartiallyFilled
+                            )
+                        {
+                            continue;
+                        }
+                        let actual_id = exit_order_id(&order);
+                        add_order_owner(owners, ambiguous, &actual_id, &t.id);
+                        add_order_owner(owners, ambiguous, &order.client_id, &t.id);
+                        self.ledger.meta_set(&format!("fill_order:{actual_id}"), &t.id)?;
+                        self.ledger.meta_set(&format!("fill_order:{}", order.client_id), &t.id)?;
+                        if actual_id == order_id || order.client_id == order_id {
+                            self.ledger.meta_set(&key, &t.id)?;
+                            return Ok(Some(t.id.clone()));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => lookup_failed = true,
+                }
+            }
+        }
+        if !lookup_failed {
+            self.ledger.meta_set(&miss_key, &now_ms().to_string())?;
+        }
+        Ok(None)
+    }
+
     /// Record execution fees and funding from Binance `userTrades` and `income`.
+    /// UserTrade rows are matched by exchange order id, never by the first trade
+    /// on a symbol. Funding has no order id, so it is assigned only to a filled
+    /// trade whose open interval contains the income timestamp.
     /// Idempotent: fills are unique by (trade_id, order_id, kind, ts).
     pub async fn sync_execution_accounting(&self) -> Result<usize, EngineError> {
         let now = now_ms();
@@ -1264,44 +1489,98 @@ impl Engine {
         let since = (last - 60_000).max(0);
         let mut inserted = 0usize;
         let trades = self.ledger.list()?;
+        let accounting: Vec<crate::ledger::Trade> = trades
+            .iter()
+            .filter(|t| {
+                let filled_status = t.is_open() || t.status == TradeStatus::Closed;
+                let has_fill = t.filled_qty.map(|q| q > Decimal::ZERO).unwrap_or_else(|| {
+                    t.avg_fill_price.is_some() && t.qty > Decimal::ZERO
+                });
+                filled_status && has_fill
+            })
+            .cloned()
+            .collect();
+        let relevant: Vec<crate::ledger::Trade> = accounting
+            .iter()
+            .filter(|t| {
+                t.is_open()
+                    || t.closed_at.map(|c| c >= since).unwrap_or(false)
+                    || t.fill_at.map(|f| f >= since).unwrap_or(false)
+                    || t.updated_at >= since
+            })
+            .cloned()
+            .collect();
         let mut symbols: BTreeMap<String, i64> = BTreeMap::new();
-        for t in &trades {
-            let relevant = t.is_open() || t.closed_at.map(|c| c >= since).unwrap_or(false)
-                || t.fill_at.map(|f| f >= since).unwrap_or(false);
-            if !relevant {
-                continue;
-            }
+        for t in &relevant {
             let start = t.fill_at.unwrap_or(t.created_at).min(t.created_at);
             let entry = symbols.entry(t.symbol.clone()).or_insert(start);
             if start < *entry {
                 *entry = start;
             }
         }
+
+        // Entry, protective, partial and full-close paths persist the venue order
+        // id in fills. Build ownership from those records instead of polling every
+        // order on every reconciler pass. Unknown ids are deliberately not matched
+        // by symbol/time, which prevents cross-trade fee attribution.
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        let mut ambiguous: BTreeSet<String> = BTreeSet::new();
+        for t in &accounting {
+            for f in self.ledger.fills_for(&t.id)? {
+                add_order_owner(&mut owners, &mut ambiguous, &f.order_id, &t.id);
+            }
+        }
+
         for (symbol, start) in symbols {
             let since_trade = start.max(since).saturating_sub(60_000);
             if let Ok(fills) = self.venue.user_trades(&symbol, since_trade).await {
-                // Match exchange fills to ledger trades by symbol and time window.
                 for f in fills {
-                    if let Some(t) = trades.iter().find(|t| {
-                        t.symbol == symbol
-                            && f.ts >= t.created_at.saturating_sub(60_000)
-                            && t.closed_at.map(|c| f.ts <= c + 60_000).unwrap_or(true)
-                    }) {
-                        let kind = if f.realized_pnl != Decimal::ZERO { "exit" } else { "entry" };
-                        let before = self.ledger.fills_for(&t.id)?.len();
-                        self.ledger.record_fill(
-                            &t.id,
-                            &format!("bt-{}", f.id),
-                            kind,
-                            f.price,
-                            f.qty,
-                            f.fee,
-                            Decimal::ZERO,
-                            f.ts,
-                        )?;
-                        if self.ledger.fills_for(&t.id)?.len() > before {
-                            inserted += 1;
-                        }
+                    let existing = owners.get(&f.order_id).cloned();
+                    let trade_id = match existing {
+                        Some(id) => Some(id),
+                        None => self
+                            .resolve_execution_order(
+                                &symbol,
+                                &f.order_id,
+                                &accounting,
+                                &mut owners,
+                                &mut ambiguous,
+                            )
+                            .await?,
+                    };
+                    let Some(trade_id) = trade_id else {
+                        // An unknown order id must not fall back to a time/symbol
+                        // match: that is how fees land on a different trade.
+                        continue;
+                    };
+                    let Some(t) = accounting
+                        .iter()
+                        .find(|t| t.id == trade_id && t.symbol == symbol)
+                    else {
+                        continue;
+                    };
+                    let is_exit = (t.side == crate::signal::Side::Long
+                        && f.side.eq_ignore_ascii_case("SELL"))
+                        || (t.side == crate::signal::Side::Short
+                            && f.side.eq_ignore_ascii_case("BUY"));
+                    let kind = if is_exit || f.realized_pnl != Decimal::ZERO {
+                        "exit"
+                    } else {
+                        "entry"
+                    };
+                    let before = self.ledger.fills_for(&t.id)?.len();
+                    self.ledger.record_fill(
+                        &t.id,
+                        &format!("bt-{}", f.id),
+                        kind,
+                        f.price,
+                        f.qty,
+                        f.fee,
+                        Decimal::ZERO,
+                        f.ts,
+                    )?;
+                    if self.ledger.fills_for(&t.id)?.len() > before {
+                        inserted += 1;
                     }
                 }
             }
@@ -1310,9 +1589,20 @@ impl Engine {
                     if inc.income_type != "FUNDING" {
                         continue;
                     }
-                    if let Some(t) = trades.iter().find(|t| {
-                        t.symbol == symbol && inc.ts >= t.fill_at.unwrap_or(t.created_at).saturating_sub(60_000)
-                    }) {
+                    let candidate = accounting
+                        .iter()
+                        .filter(|t| {
+                            if t.symbol != symbol {
+                                return false;
+                            }
+                            let start = t.fill_at.unwrap_or(t.created_at);
+                            inc.ts >= start.saturating_sub(60_000)
+                                && t.closed_at
+                                    .map(|c| inc.ts <= c.saturating_add(60_000))
+                                    .unwrap_or(true)
+                        })
+                        .max_by_key(|t| t.fill_at.unwrap_or(t.created_at));
+                    if let Some(t) = candidate {
                         let before = self.ledger.fills_for(&t.id)?.len();
                         self.ledger.record_fill(
                             &t.id,
@@ -1443,19 +1733,31 @@ impl Engine {
                 Ok(Some(ord)) if ord.filled_qty > Decimal::ZERO && ord.status.has_fill() => {
                     // It filled while we were trying to kill: close it and record it.
                     match self.venue.close(&trade.symbol).await {
-                        Ok(()) => {
-                            let _ = self.ledger.transition(
-                                &trade.id,
-                                &[trade.status],
-                                TradeStatus::Closed,
-                                Some(&format!("kill switch ({reason}): in-flight entry found filled; closed")),
-                                now,
-                                &[
-                                    ("filled_qty", Some(ord.filled_qty.normalize().to_string())),
-                                    ("closed_at", Some(now.to_string())),
-                                ],
+                        Ok(close_order) => {
+                            let mut filled_trade = trade.clone();
+                            filled_trade.filled_qty = Some(ord.filled_qty);
+                            if ord.avg_price > Decimal::ZERO {
+                                filled_trade.avg_fill_price = Some(ord.avg_price);
+                            }
+                            let close_reason = format!(
+                                "kill switch ({reason}): in-flight entry found filled; closed"
                             );
-                            report.closed.push(trade.id.clone());
+                            if self.transition_close(
+                                &filled_trade,
+                                ord.filled_qty,
+                                close_order.as_ref(),
+                                None,
+                                &close_reason,
+                                now,
+                                &[trade.status],
+                            )? {
+                                self.ledger.patch(
+                                    &trade.id,
+                                    &[("filled_qty", Some(ord.filled_qty.normalize().to_string()))],
+                                    now,
+                                )?;
+                                report.closed.push(trade.id.clone());
+                            }
                         }
                         Err(e) => report.errors.push(format!("close {} after in-flight fill: {e}", trade.symbol)),
                     }
@@ -1500,17 +1802,20 @@ impl Engine {
         }
         for symbol in &symbols {
             match self.venue.close(symbol).await {
-                Ok(()) => {
+                Ok(close_order) => {
                     for t in open.iter().filter(|t| &t.symbol == symbol) {
-                        let _ = self.ledger.transition(
-                            &t.id,
-                            &[t.status],
-                            TradeStatus::Closed,
-                            Some(&format!("kill switch ({reason}): position closed")),
+                        let close_reason = format!("kill switch ({reason}): position closed");
+                        if self.transition_close(
+                            t,
+                            remaining_qty(t),
+                            close_order.as_ref(),
+                            None,
+                            &close_reason,
                             now,
-                            &[("closed_at", Some(now.to_string()))],
-                        );
-                        report.closed.push(t.id.clone());
+                            &[t.status],
+                        )? {
+                            report.closed.push(t.id.clone());
+                        }
                     }
                 }
                 Err(e) => report.errors.push(format!("close {symbol}: {e}")),
@@ -1630,9 +1935,46 @@ fn timeframe_ms(tf: &str) -> i64 {
 }
 
 fn pnl_add(trade: &crate::ledger::Trade, qty: Decimal, exit_price: Decimal) -> Decimal {
-    let entry = trade.avg_fill_price.unwrap_or(Decimal::ZERO);
+    let entry = trade.avg_fill_price.or(trade.entry_price).unwrap_or(Decimal::ZERO);
     let dir = trade.side.dir();
     trade.realized_pnl.unwrap_or(Decimal::ZERO) + (exit_price - entry) * dir * qty
+}
+
+fn exit_order_id(order: &crate::venue::VenueOrder) -> String {
+    if order.order_id.is_empty() {
+        order.client_id.clone()
+    } else {
+        order.order_id.clone()
+    }
+}
+
+fn add_order_owner(
+    owners: &mut BTreeMap<String, String>,
+    ambiguous: &mut BTreeSet<String>,
+    order_id: &str,
+    trade_id: &str,
+) {
+    if order_id.is_empty() || ambiguous.contains(order_id) {
+        return;
+    }
+    if let Some(existing) = owners.get(order_id) {
+        if existing != trade_id {
+            owners.remove(order_id);
+            ambiguous.insert(order_id.to_string());
+        }
+    } else {
+        owners.insert(order_id.to_string(), trade_id.to_string());
+    }
+}
+
+/// PnL is only calculated when both entry and exit prices are known. Existing
+/// cumulative PnL is preserved when a venue cannot supply a close price.
+fn close_pnl(trade: &crate::ledger::Trade, qty: Decimal, exit_price: Decimal) -> Option<Decimal> {
+    let entry = trade.avg_fill_price.or(trade.entry_price)?;
+    if entry <= Decimal::ZERO || qty <= Decimal::ZERO || exit_price <= Decimal::ZERO {
+        return trade.realized_pnl;
+    }
+    Some(pnl_add(trade, qty, exit_price))
 }
 
 fn order_filled(o: &crate::venue::VenueOrder) -> bool {
@@ -1642,7 +1984,7 @@ fn order_filled(o: &crate::venue::VenueOrder) -> bool {
 
 fn position_for_trade(trade: &crate::ledger::Trade) -> crate::venue::Position {
     crate::venue::Position {
-        client_id_base: trade.client_id_base.clone(),
+        client_id_base: trade.protection_base(),
         symbol: trade.symbol.clone(),
         side: trade.side,
         qty: trade.filled_qty.unwrap_or(trade.qty),
@@ -1864,6 +2206,7 @@ mod tests {
         v.seed_order(
             crate::venue::VenueOrder {
                 client_id: e.ledger.get("c1").unwrap().unwrap().entry_client_id(),
+                order_id: e.ledger.get("c1").unwrap().unwrap().entry_client_id(),
                 status: crate::venue::VenueOrderStatus::Canceled,
                 filled_qty: Decimal::ZERO,
                 avg_price: Decimal::ZERO,
@@ -1915,6 +2258,7 @@ mod tests {
         assert_eq!(after.status, TradeStatus::Closed);
         assert!(after.reason.unwrap_or_default().contains("stop-loss"));
         assert_eq!(after.exit_price, Some(dec("98")));
+        assert_eq!(after.realized_pnl, Some(dec("-1")));
         assert!(v.cancelled().contains(&t.tp_client_id()), "sibling take-profit cancelled");
     }
 
@@ -1934,6 +2278,7 @@ mod tests {
         assert_eq!(after.status, TradeStatus::Closed);
         assert!(after.reason.unwrap_or_default().contains("take-profit"));
         assert_eq!(after.exit_price, Some(dec("106")));
+        assert_eq!(after.realized_pnl, Some(dec("3")));
         assert!(v.cancelled().contains(&t.stop_client_id()));
     }
 
@@ -2224,11 +2569,15 @@ mod tests {
         assert!(missing.errors.iter().any(|x| x.contains("no open position")));
         assert!(v.closed().is_empty());
         // Closing the open symbol succeeds, closes the ledger trade, and does not halt.
+        v.set_rules(|r| r.last_price = dec("110"));
         let rep = e.close_positions(Some("btcusdt"), "owner /close").await.unwrap();
         assert!(rep.ok, "{:?}", rep.errors);
         assert_eq!(rep.closed, vec!["manual-close-1".to_string()]);
         assert!(rep.errors.is_empty());
-        assert_eq!(e.ledger.get("manual-close-1").unwrap().unwrap().status, TradeStatus::Closed);
+        let closed = e.ledger.get("manual-close-1").unwrap().unwrap();
+        assert_eq!(closed.status, TradeStatus::Closed);
+        assert_eq!(closed.exit_price, Some(dec("110")));
+        assert_eq!(closed.realized_pnl, Some(dec("5")));
         assert_eq!(v.closed(), vec!["BTCUSDT".to_string()]);
         assert!(!e.is_halted());
         // No open positions left: a second close is a clean no-op report.
@@ -2303,11 +2652,14 @@ mod tests {
     #[tokio::test]
     async fn partial_close_reduces_position_and_reprotects_remainder() {
         let (e, v) = engine();
-        let out = e.submit_signal(sig("pc-1")).await.unwrap();
+        let mut signal = sig("pc-1");
+        signal.take_profit = Some(dec("106"));
+        let out = e.submit_signal(signal).await.unwrap();
         assert_eq!(out.status, TradeStatus::Protected);
         let before = e.ledger.get("pc-1").unwrap().unwrap();
         let qty = before.filled_qty.unwrap();
         assert_eq!(qty, dec("0.5"));
+        v.set_rules(|r| r.last_price = dec("110"));
         let rep = e.close_trade("pc-1", 50.0, "take some off").await.unwrap();
         assert!(rep.ok, "{:?}", rep.error);
         assert_eq!(rep.closed_qty, Some(dec("0.25")));
@@ -2315,6 +2667,9 @@ mod tests {
         let after = e.ledger.get("pc-1").unwrap().unwrap();
         assert_eq!(after.status, TradeStatus::Protected);
         assert_eq!(after.filled_qty, Some(dec("0.25")));
+        assert_eq!(after.realized_pnl, Some(dec("2.5")));
+        assert_ne!(after.stop_client_id(), before.stop_client_id());
+        assert_ne!(after.tp_client_id(), before.tp_client_id());
         assert_eq!(v.positions().len(), 1);
         assert_eq!(v.positions()[0].qty, dec("0.25"));
         // The old protection was cancelled and a new stop for the remainder exists.
@@ -2324,15 +2679,60 @@ mod tests {
         // The partial close is recorded as a fill.
         let fills = e.ledger.fills_for("pc-1").unwrap();
         assert!(fills.iter().any(|f| f.kind == "partial_close" && f.qty == dec("0.25")));
-        // Closing the rest uses the full-close path.
+        // Closing the rest uses the full-close path and preserves cumulative PnL.
+        v.set_rules(|r| r.last_price = dec("120"));
         let rep2 = e.close_trade("pc-1", 100.0, "done").await.unwrap();
         assert!(rep2.ok, "{:?}", rep2.error);
         assert_eq!(rep2.remaining_qty, Some(Decimal::ZERO));
-        assert_eq!(e.ledger.get("pc-1").unwrap().unwrap().status, TradeStatus::Closed);
+        let final_trade = e.ledger.get("pc-1").unwrap().unwrap();
+        assert_eq!(final_trade.status, TradeStatus::Closed);
+        assert_eq!(final_trade.exit_price, Some(dec("120")));
+        assert_eq!(final_trade.realized_pnl, Some(dec("7.5")));
         assert!(v.positions().is_empty());
         // Invalid percentages and unknown ids are rejected.
         assert!(e.close_trade("pc-1", 50.0, "x").await.is_err());
         assert!(e.close_trade("nope", 50.0, "x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn partial_close_after_tp1_uses_fresh_ids_and_preserves_cumulative_pnl() {
+        let (e, v) = engine();
+        e.submit_signal(tiered_sig("pc-tier", "2", "1.5")).await.unwrap();
+        let original = e.ledger.get("pc-tier").unwrap().unwrap();
+        let after_tp1 = fill_and_reconcile(
+            &e,
+            &v,
+            &original.tp1_client_id(),
+            dec("0.2"),
+            dec("102"),
+        )
+        .await;
+        assert_eq!(after_tp1.status, TradeStatus::Tp1Done);
+        assert_eq!(after_tp1.realized_pnl, Some(dec("0.4")));
+        v.add_position(crate::venue::VenuePosition {
+            symbol: "BTCUSDT".into(),
+            side: Side::Long,
+            qty: dec("0.3"),
+            entry_price: dec("100"),
+        });
+        v.set_rules(|r| r.last_price = dec("110"));
+        let partial = e.close_trade("pc-tier", 50.0, "reduce after TP1").await.unwrap();
+        assert!(partial.ok, "{:?}", partial.error);
+        assert_eq!(partial.closed_qty, Some(dec("0.15")));
+        assert_eq!(partial.remaining_qty, Some(dec("0.15")));
+        let after_partial = e.ledger.get("pc-tier").unwrap().unwrap();
+        assert_eq!(after_partial.realized_pnl, Some(dec("1.9")));
+        assert_ne!(after_partial.stop_client_id(), after_tp1.stop_client_id());
+        assert_ne!(after_partial.tp1_client_id(), after_tp1.tp1_client_id());
+        assert_ne!(after_partial.tp2_client_id(), after_tp1.tp2_client_id());
+
+        v.set_rules(|r| r.last_price = dec("120"));
+        let final_close = e.close_trade("pc-tier", 100.0, "finish").await.unwrap();
+        assert!(final_close.ok, "{:?}", final_close.error);
+        let closed = e.ledger.get("pc-tier").unwrap().unwrap();
+        assert_eq!(closed.status, TradeStatus::Closed);
+        assert_eq!(closed.exit_price, Some(dec("120")));
+        assert_eq!(closed.realized_pnl, Some(dec("4.9")));
     }
 
     #[tokio::test]
@@ -2379,12 +2779,14 @@ mod tests {
         e.reconcile_once().await.unwrap();
         assert_eq!(e.ledger.get("ts-1").unwrap().unwrap().status, TradeStatus::Protected);
         // Below +0.5R it is closed at market with a time-stop reason.
-        v.set_rules(|r| r.last_price = dec("100"));
+        v.set_rules(|r| r.last_price = dec("100.25"));
         let rep = e.reconcile_once().await.unwrap();
         assert!(rep.closed >= 1, "{:?}", rep);
         let after = e.ledger.get("ts-1").unwrap().unwrap();
         assert_eq!(after.status, TradeStatus::Closed);
         assert!(after.reason.unwrap_or_default().contains("time stop"));
+        assert_eq!(after.exit_price, Some(dec("100.25")));
+        assert_eq!(after.realized_pnl, Some(dec("0.125")));
         assert!(v.positions().is_empty());
     }
 
@@ -2400,6 +2802,7 @@ mod tests {
         let e = Engine::new(Arc::new(Ledger::open_in_memory().unwrap()), v2.clone(), cfg);
         let out = e.submit_signal(sig("opp-long")).await.unwrap();
         assert_eq!(out.status, TradeStatus::Protected);
+        v2.set_rules(|r| r.last_price = dec("101"));
         let mut short = sig("opp-short");
         short.side = Side::Short;
         short.stop = dec("102");
@@ -2408,6 +2811,8 @@ mod tests {
         let long = e.ledger.get("opp-long").unwrap().unwrap();
         assert_eq!(long.status, TradeStatus::Closed);
         assert!(long.reason.unwrap_or_default().contains("opposite signal exit"));
+        assert_eq!(long.exit_price, Some(dec("101")));
+        assert_eq!(long.realized_pnl, Some(dec("0.5")));
         assert_eq!(e.ledger.get("opp-short").unwrap().unwrap().status, TradeStatus::Protected);
         // Only the new short position remains open at the venue.
         assert_eq!(v2.positions().len(), 1);
@@ -2420,8 +2825,9 @@ mod tests {
         let out = e.submit_signal(sig("acct-1")).await.unwrap();
         assert_eq!(out.status, TradeStatus::Protected);
         let t = now_ms();
+        let entry_order_id = e.ledger.get("acct-1").unwrap().unwrap().entry_client_id();
         v.set_user_trades(vec![crate::venue::VenueUserTrade {
-            id: "ut-1".into(), order_id: "ex-1".into(), price: dec("100"),
+            id: "ut-1".into(), order_id: entry_order_id, price: dec("100"),
             qty: dec("0.5"), fee: dec("0.025"), fee_asset: "USDT".into(),
             realized_pnl: dec("5"), side: "SELL".into(), ts: t,
         }]);
@@ -2437,5 +2843,98 @@ mod tests {
         assert_eq!(fills.iter().filter(|f| f.kind == "funding").count(), 1);
         assert_eq!(fills.iter().find(|f| f.kind == "exit").unwrap().fee, dec("0.025"));
         assert_eq!(fills.iter().find(|f| f.kind == "funding").unwrap().funding, dec("-0.01"));
+    }
+
+    #[tokio::test]
+    async fn execution_accounting_requires_filled_trade_and_matching_order_id() {
+        let (e, v) = engine();
+        for (id, status) in [
+            ("acct-rejected", TradeStatus::Rejected),
+            ("acct-shadow", TradeStatus::Shadow),
+        ] {
+            let mut signal = sig(id);
+            signal.created_at = now_ms() - 20_000;
+            let base = crate::executor::client_id_base(id);
+            e.ledger
+                .insert_received(&signal, Mode::Auto, &base, signal.created_at)
+                .unwrap();
+            e.ledger
+                .transition(id, &[TradeStatus::Received], status, Some("test non-filled"), now_ms(), &[])
+                .unwrap();
+        }
+        e.submit_signal(sig("acct-good")).await.unwrap();
+        let good_entry = e.ledger.get("acct-good").unwrap().unwrap().entry_client_id();
+        let ts = now_ms();
+        v.set_user_trades(vec![crate::venue::VenueUserTrade {
+            id: "ut-unknown".into(),
+            order_id: "unknown-order".into(),
+            price: dec("100"),
+            qty: dec("0.5"),
+            fee: dec("0.025"),
+            fee_asset: "USDT".into(),
+            realized_pnl: dec("5"),
+            side: "SELL".into(),
+            ts,
+        }]);
+        assert_eq!(e.sync_execution_accounting().await.unwrap(), 0);
+        assert!(e.ledger.fills_for("acct-rejected").unwrap().is_empty());
+        assert!(e.ledger.fills_for("acct-shadow").unwrap().is_empty());
+
+        v.set_user_trades(vec![crate::venue::VenueUserTrade {
+            id: "ut-good".into(),
+            order_id: good_entry,
+            price: dec("100"),
+            qty: dec("0.5"),
+            fee: dec("0.025"),
+            fee_asset: "USDT".into(),
+            realized_pnl: dec("5"),
+            side: "SELL".into(),
+            ts,
+        }]);
+        assert_eq!(e.sync_execution_accounting().await.unwrap(), 1);
+        assert!(e
+            .ledger
+            .fills_for("acct-good")
+            .unwrap()
+            .iter()
+            .any(|f| f.order_id == "bt-ut-good"));
+        assert!(e.ledger.fills_for("acct-rejected").unwrap().is_empty());
+        assert!(e.ledger.fills_for("acct-shadow").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn execution_accounting_resolves_legacy_numeric_order_once() {
+        let (e, v) = engine();
+        e.submit_signal(sig("acct-legacy")).await.unwrap();
+        let client_id = e.ledger.get("acct-legacy").unwrap().unwrap().entry_client_id();
+        v.seed_order(
+            crate::venue::VenueOrder {
+                client_id,
+                order_id: "exchange-123".into(),
+                status: VenueOrderStatus::Filled,
+                filled_qty: dec("0.5"),
+                avg_price: dec("100"),
+            },
+            None,
+        );
+        v.set_user_trades(vec![crate::venue::VenueUserTrade {
+            id: "ut-legacy".into(),
+            order_id: "exchange-123".into(),
+            price: dec("100"),
+            qty: dec("0.5"),
+            fee: dec("0.025"),
+            fee_asset: "USDT".into(),
+            realized_pnl: dec("5"),
+            side: "SELL".into(),
+            ts: now_ms(),
+        }]);
+        assert_eq!(e.sync_execution_accounting().await.unwrap(), 1);
+        assert_eq!(e.sync_execution_accounting().await.unwrap(), 0);
+        assert!(e
+            .ledger
+            .fills_for("acct-legacy")
+            .unwrap()
+            .iter()
+            .any(|f| f.order_id == "bt-ut-legacy"));
     }
 }

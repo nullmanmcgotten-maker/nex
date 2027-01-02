@@ -96,10 +96,15 @@ function computePerformance({ trades = [], fills = [], now = Date.now() } = {}) 
     const fs = fillsByTrade.get(String(t.id)) || [];
     const fees = fs.reduce((a, f) => a + num(f.fee), 0);
     const funding = fs.reduce((a, f) => a + num(f.funding), 0);
-    const gross = num(t.realized_pnl);
-    const net = gross - fees + funding;
     const qty = num(t.filled_qty != null ? t.filled_qty : t.qty);
     const entry = num(t.avg_fill_price != null ? t.avg_fill_price : t.entry_price);
+    const direction = String(t.side || '').toLowerCase() === 'short' ? -1 : 1;
+    const gross = t.realized_pnl != null
+      ? num(t.realized_pnl)
+      : (t.exit_price != null && entry > 0 && qty > 0
+        ? (num(t.exit_price) - entry) * direction * qty
+        : 0);
+    const net = gross - fees + funding;
     const riskUsd = Math.abs(entry - num(t.stop)) * Math.abs(qty);
     const r = riskUsd > 0 ? net / riskUsd : null;
     const closedAt = t.closed_at || t.updated_at || 0;

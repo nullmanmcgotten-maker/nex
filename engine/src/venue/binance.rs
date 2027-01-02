@@ -178,6 +178,14 @@ pub fn algo_order_params(
     ]
 }
 
+fn exchange_order_id(v: &Value, client_id: &str) -> String {
+    v.get("orderId")
+        .or_else(|| v.get("actualOrderId"))
+        .and_then(|id| id.as_str().map(str::to_string).or_else(|| id.as_u64().map(|n| n.to_string())))
+        .filter(|id| !id.is_empty() && id != "0")
+        .unwrap_or_else(|| client_id.to_string())
+}
+
 fn map_status(s: &str) -> VenueOrderStatus {
     match s.to_ascii_uppercase().as_str() {
         "PARTIALLY_FILLED" => VenueOrderStatus::PartiallyFilled,
@@ -219,6 +227,7 @@ pub fn parse_order_json(v: &Value, client_id: &str) -> Option<VenueOrder> {
     };
     Some(VenueOrder {
         client_id: client_id.to_string(),
+        order_id: exchange_order_id(v, client_id),
         status: map_status(status_s),
         filled_qty: executed,
         avg_price: avg,
@@ -252,7 +261,13 @@ pub fn parse_algo_order_json(v: &Value, client_id: &str) -> Option<VenueOrder> {
         }
         _ => VenueOrderStatus::New,
     };
-    Some(VenueOrder { client_id: client_id.to_string(), status, filled_qty: executed, avg_price: avg })
+    Some(VenueOrder {
+        client_id: client_id.to_string(),
+        order_id: exchange_order_id(v, client_id),
+        status,
+        filled_qty: executed,
+        avg_price: avg,
+    })
 }
 
 /// Exchange order id created by a triggered algo order, if there is one.
@@ -713,13 +728,14 @@ impl Venue for BinanceVenue {
         let parsed = parse_order_json(&resp, &order.client_id);
         if let Some(p) = &parsed {
             if p.filled_qty > Decimal::ZERO && p.status.has_fill() {
-                return Ok(Fill { filled_qty: p.filled_qty, avg_price: p.avg_price, status: p.status });
+                return Ok(Fill { order_id: p.order_id.clone(), filled_qty: p.filled_qty, avg_price: p.avg_price, status: p.status });
             }
         }
         self.remember_symbol(&order.client_id, &order.symbol);
         match self.find_order(&order.client_id).await? {
-            Some(o) => Ok(Fill { filled_qty: o.filled_qty, avg_price: o.avg_price, status: o.status }),
+            Some(o) => Ok(Fill { order_id: o.order_id.clone(), filled_qty: o.filled_qty, avg_price: o.avg_price, status: o.status }),
             None => Ok(Fill {
+                order_id: parsed.as_ref().map(|p| p.order_id.clone()).unwrap_or_else(|| order.client_id.clone()),
                 filled_qty: parsed.as_ref().map(|p| p.filled_qty).unwrap_or(Decimal::ZERO),
                 avg_price: parsed.as_ref().map(|p| p.avg_price).unwrap_or(Decimal::ZERO),
                 status: VenueOrderStatus::New,
@@ -821,7 +837,7 @@ impl Venue for BinanceVenue {
         }
     }
 
-    async fn close_partial(&self, symbol: &str, side: Side, qty: Decimal) -> Result<(), VenueError> {
+    async fn close_partial(&self, symbol: &str, side: Side, qty: Decimal) -> Result<Option<VenueOrder>, VenueError> {
         let info = self.symbol_info(symbol).await?;
         let qty = crate::risk::floor_to_step(qty, info.step_size);
         if qty <= Decimal::ZERO {
@@ -838,7 +854,7 @@ impl Venue for BinanceVenue {
             ("type".into(), "MARKET".into()),
             ("quantity".into(), fmt_dec(qty)),
             ("reduceOnly".into(), "true".into()),
-            ("newClientOrderId".into(), cid),
+            ("newClientOrderId".into(), cid.clone()),
             ("newOrderRespType".into(), "RESULT".into()),
         ];
         let resp = self.request("POST", "/fapi/v1/order", params, true).await?;
@@ -846,7 +862,17 @@ impl Venue for BinanceVenue {
         if status == "REJECTED" || status == "EXPIRED" || status == "CANCELED" {
             return Err(VenueError::Rejected(format!("partial close status {status}")));
         }
-        Ok(())
+        let mut order = parse_order_json(&resp, &cid).unwrap_or_else(|| VenueOrder {
+            client_id: cid.clone(),
+            order_id: exchange_order_id(&resp, &cid),
+            status: VenueOrderStatus::Filled,
+            filled_qty: qty,
+            avg_price: Decimal::ZERO,
+        });
+        if order.avg_price <= Decimal::ZERO {
+            order.avg_price = self.rules(symbol).await?.last_price;
+        }
+        Ok(Some(order))
     }
 
     async fn user_trades(&self, symbol: &str, since_ms: i64) -> Result<Vec<VenueUserTrade>, VenueError> {
@@ -927,7 +953,7 @@ impl Venue for BinanceVenue {
         Ok(out)
     }
 
-    async fn close(&self, symbol: &str) -> Result<(), VenueError> {
+    async fn close(&self, symbol: &str) -> Result<Option<VenueOrder>, VenueError> {
         // Safety: NEVER cancel the protective orders before the position is closed.
         // If the closing order fails, the stop/target stay live on the exchange and the
         // engine retries the close on the next reconciler pass.
@@ -943,7 +969,7 @@ impl Venue for BinanceVenue {
         if amt == Decimal::ZERO {
             // No position left: clean up any dangling orders and report success.
             self.cancel_symbol_orders(symbol).await;
-            return Ok(());
+            return Ok(None);
         }
         let side = if amt > Decimal::ZERO { "SELL" } else { "BUY" };
         let cid = format!("nxclose{}", (now_ms() % 1_000_000_000_000) as u64);
@@ -953,13 +979,23 @@ impl Venue for BinanceVenue {
             ("type".into(), "MARKET".into()),
             ("quantity".into(), fmt_dec(amt.abs())),
             ("reduceOnly".into(), "true".into()),
-            ("newClientOrderId".into(), cid),
+            ("newClientOrderId".into(), cid.clone()),
             ("newOrderRespType".into(), "RESULT".into()),
         ];
-        self.request("POST", "/fapi/v1/order", params, true).await?;
+        let resp = self.request("POST", "/fapi/v1/order", params, true).await?;
+        let mut order = parse_order_json(&resp, &cid).unwrap_or_else(|| VenueOrder {
+            client_id: cid.clone(),
+            order_id: exchange_order_id(&resp, &cid),
+            status: VenueOrderStatus::Filled,
+            filled_qty: amt.abs(),
+            avg_price: Decimal::ZERO,
+        });
+        if order.avg_price <= Decimal::ZERO {
+            order.avg_price = self.rules(symbol).await?.last_price;
+        }
         // Position closed: now remove the surviving conditional orders for this symbol.
         self.cancel_symbol_orders(symbol).await;
-        Ok(())
+        Ok(Some(order))
     }
 }
 
@@ -1067,6 +1103,7 @@ mod tests {
         }"#).unwrap();
         let parsed = parse_order_json(&o, "nxabc-e").unwrap();
         assert_eq!(parsed.status, VenueOrderStatus::Filled);
+        assert_eq!(parsed.order_id, "123");
         assert_eq!(parsed.filled_qty, Decimal::from_str("0.5").unwrap());
         assert_eq!(parsed.avg_price, Decimal::from_str("65000").unwrap());
 
@@ -1076,6 +1113,7 @@ mod tests {
         }"#).unwrap();
         let parsed = parse_order_json(&partial, "nxabc-e").unwrap();
         assert_eq!(parsed.status, VenueOrderStatus::PartiallyFilled);
+        assert_eq!(parsed.order_id, "124");
         assert_eq!(parsed.avg_price, Decimal::from_str("65000").unwrap());
 
         let algo: Value = serde_json::from_str(r#"{

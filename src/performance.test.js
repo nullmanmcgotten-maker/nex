@@ -44,3 +44,21 @@ test('performance aggregates net PnL, R, profit factor and groups', () => {
   assert.equal(exitTypeOf({ reason: 'manual close' }), 'manual');
   assert.ok(p.overall.fees > 0);
 });
+
+test('performance derives missing legacy realized PnL from exit price and side', () => {
+  const base = {
+    source: 'signal-scanner', symbol: 'BTCUSDT', status: 'CLOSED', closed_at: 1700000000000,
+    filled_qty: '0.5', avg_fill_price: '100', stop: '98', exit: {},
+  };
+  const p = computePerformance({
+    trades: [
+      { ...base, id: 'legacy-long', side: 'Long', exit_price: '106', realized_pnl: null },
+      { ...base, id: 'legacy-short', side: 'Short', exit_price: '94', realized_pnl: null },
+    ],
+    now: 1700000000000,
+  });
+  assert.equal(p.overall.count, 2);
+  assert.equal(p.overall.totalNet, 6);
+  assert.equal(p.trades.find(t => t.id === 'legacy-long').gross, 3);
+  assert.equal(p.trades.find(t => t.id === 'legacy-short').gross, 3);
+});

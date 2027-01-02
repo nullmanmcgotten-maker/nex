@@ -113,6 +113,14 @@ pub struct ExitState {
     pub tp1_exit_price: Option<Decimal>,
     #[serde(default, with = "crate::signal::dec_opt_str")]
     pub tp2_exit_price: Option<Decimal>,
+    /// Base used for the current stop/target client ids. A new base is allocated
+    /// after a manual partial close so cancelled Binance algo ids are never reused.
+    #[serde(default)]
+    pub protection_base: Option<String>,
+    /// True while a protection placement is unconfirmed. Retries must reuse the
+    /// same ids; only a confirmed partial close starts a new generation.
+    #[serde(default)]
+    pub protection_pending: bool,
     #[serde(default)]
     pub stop_client_id: Option<String>,
     #[serde(default, with = "crate::signal::dec_opt_str")]
@@ -149,6 +157,8 @@ impl Default for ExitState {
             tp2_filled_at: None,
             tp1_exit_price: None,
             tp2_exit_price: None,
+            protection_base: None,
+            protection_pending: false,
             stop_client_id: None,
             stop_qty: None,
             stop_seq: 0,
@@ -246,20 +256,23 @@ impl Trade {
     pub fn entry_client_id(&self) -> String {
         format!("{}-e", self.client_id_base)
     }
+    pub fn protection_base(&self) -> String {
+        self.exit.protection_base.clone().unwrap_or_else(|| self.client_id_base.clone())
+    }
     pub fn stop_client_id(&self) -> String {
         self.exit
             .stop_client_id
             .clone()
-            .unwrap_or_else(|| format!("{}-s", self.client_id_base))
+            .unwrap_or_else(|| format!("{}-s", self.protection_base()))
     }
     pub fn tp_client_id(&self) -> String {
-        format!("{}-t", self.client_id_base)
+        format!("{}-t", self.protection_base())
     }
     pub fn tp1_client_id(&self) -> String {
-        format!("{}-p1", self.client_id_base)
+        format!("{}-p1", self.protection_base())
     }
     pub fn tp2_client_id(&self) -> String {
-        format!("{}-p2", self.client_id_base)
+        format!("{}-p2", self.protection_base())
     }
     pub fn is_tiered(&self) -> bool {
         self.exit.trail

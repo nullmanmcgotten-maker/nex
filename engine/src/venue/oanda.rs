@@ -315,7 +315,7 @@ impl OandaVenue {
                     } else {
                         Decimal::ZERO
                     };
-                    return Ok(Some(VenueOrder { client_id: client_id.to_string(), status, filled_qty, avg_price }));
+                    return Ok(Some(VenueOrder { client_id: client_id.to_string(), order_id: client_id.to_string(), status, filled_qty, avg_price }));
                 }
                 // Trade is already closed and the dependent order was removed after filling.
                 let trade_state = trade.get("state").and_then(|x| x.as_str()).unwrap_or("OPEN");
@@ -333,6 +333,7 @@ impl OandaVenue {
                         .unwrap_or(Decimal::ZERO);
                     return Ok(Some(VenueOrder {
                         client_id: client_id.to_string(),
+                        order_id: client_id.to_string(),
                         status: VenueOrderStatus::Filled,
                         filled_qty: units,
                         avg_price,
@@ -508,14 +509,14 @@ impl Venue for OandaVenue {
                 .and_then(|s| parse_decimal(s).ok())
                 .unwrap_or(Decimal::ZERO);
             if units > Decimal::ZERO {
-                return Ok(Fill { filled_qty: units, avg_price: price, status: VenueOrderStatus::Filled });
+                return Ok(Fill { order_id: order.client_id.clone(), filled_qty: units, avg_price: price, status: VenueOrderStatus::Filled });
             }
         }
         // LIMIT order resting on the book.
         if res.get("orderCreateTransaction").filter(|v| !v.is_null()).is_some() {
-            return Ok(Fill { filled_qty: Decimal::ZERO, avg_price: Decimal::ZERO, status: VenueOrderStatus::New });
+            return Ok(Fill { order_id: order.client_id.clone(), filled_qty: Decimal::ZERO, avg_price: Decimal::ZERO, status: VenueOrderStatus::New });
         }
-        Ok(Fill { filled_qty: Decimal::ZERO, avg_price: Decimal::ZERO, status: VenueOrderStatus::New })
+        Ok(Fill { order_id: order.client_id.clone(), filled_qty: Decimal::ZERO, avg_price: Decimal::ZERO, status: VenueOrderStatus::New })
     }
 
     async fn place_protection(&self, pos: &Position) -> Result<(), VenueError> {
@@ -621,7 +622,7 @@ impl Venue for OandaVenue {
                     .and_then(|x| x.as_str())
                     .and_then(|s| parse_decimal(s).ok())
                     .unwrap_or(Decimal::ZERO);
-                Ok(Some(VenueOrder { client_id: client_id.to_string(), status, filled_qty, avg_price }))
+                Ok(Some(VenueOrder { client_id: client_id.to_string(), order_id: client_id.to_string(), status, filled_qty, avg_price }))
             }
             Err(VenueError::Rejected(m)) if oanda_not_found(&m) => Ok(None),
             Err(e) => Err(e),
@@ -651,7 +652,7 @@ impl Venue for OandaVenue {
         }
     }
 
-    async fn close(&self, symbol: &str) -> Result<(), VenueError> {
+    async fn close(&self, symbol: &str) -> Result<Option<VenueOrder>, VenueError> {
         let inst = normalize_instrument(symbol);
         // Close any open long/short position on this instrument.
         let pos_path = format!("/v3/accounts/{{acct}}/positions/{inst}");
@@ -699,7 +700,7 @@ impl Venue for OandaVenue {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 

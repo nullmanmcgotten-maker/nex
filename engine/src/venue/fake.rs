@@ -145,7 +145,7 @@ impl FakeVenue {
         let mut g = self.inner.lock().unwrap();
         g.orders.insert(
             client_id.to_string(),
-            VenueOrder { client_id: client_id.to_string(), status, filled_qty, avg_price },
+            VenueOrder { client_id: client_id.to_string(), order_id: client_id.to_string(), status, filled_qty, avg_price },
         );
     }
     pub fn remove_positions(&self, symbol: &str) {
@@ -264,13 +264,14 @@ impl Venue for FakeVenue {
                     order.client_id.clone(),
                     VenueOrder {
                         client_id: order.client_id.clone(),
+                        order_id: order.client_id.clone(),
                         status: VenueOrderStatus::Filled,
                         filled_qty: order.qty,
                         avg_price: price,
                     },
                 );
                 Self::apply_fill(&mut g, &order.symbol, order.side, order.qty, price);
-                Ok(Fill { filled_qty: order.qty, avg_price: price, status: VenueOrderStatus::Filled })
+                Ok(Fill { order_id: order.client_id.clone(), filled_qty: order.qty, avg_price: price, status: VenueOrderStatus::Filled })
             }
             EntryMode::Partial(frac) => {
                 let filled = floor_to_step(order.qty * frac, step);
@@ -279,6 +280,7 @@ impl Venue for FakeVenue {
                     order.client_id.clone(),
                     VenueOrder {
                         client_id: order.client_id.clone(),
+                        order_id: order.client_id.clone(),
                         status: st,
                         filled_qty: filled,
                         avg_price: if filled > Decimal::ZERO { price } else { Decimal::ZERO },
@@ -287,7 +289,7 @@ impl Venue for FakeVenue {
                 if filled > Decimal::ZERO {
                     Self::apply_fill(&mut g, &order.symbol, order.side, filled, price);
                 }
-                Ok(Fill { filled_qty: filled, avg_price: price, status: st })
+                Ok(Fill { order_id: order.client_id.clone(), filled_qty: filled, avg_price: price, status: st })
             }
             EntryMode::Timeout { fills } => {
                 if fills {
@@ -295,6 +297,7 @@ impl Venue for FakeVenue {
                         order.client_id.clone(),
                         VenueOrder {
                             client_id: order.client_id.clone(),
+                            order_id: order.client_id.clone(),
                             status: VenueOrderStatus::Filled,
                             filled_qty: order.qty,
                             avg_price: price,
@@ -310,6 +313,7 @@ impl Venue for FakeVenue {
                         order.client_id.clone(),
                         VenueOrder {
                             client_id: order.client_id.clone(),
+                            order_id: order.client_id.clone(),
                             status: VenueOrderStatus::Filled,
                             filled_qty: order.qty,
                             avg_price: price,
@@ -324,18 +328,20 @@ impl Venue for FakeVenue {
                     order.client_id.clone(),
                     VenueOrder {
                         client_id: order.client_id.clone(),
+                        order_id: order.client_id.clone(),
                         status: VenueOrderStatus::New,
                         filled_qty: Decimal::ZERO,
                         avg_price: Decimal::ZERO,
                     },
                 );
-                Ok(Fill { filled_qty: Decimal::ZERO, avg_price: Decimal::ZERO, status: VenueOrderStatus::New })
+                Ok(Fill { order_id: order.client_id.clone(), filled_qty: Decimal::ZERO, avg_price: Decimal::ZERO, status: VenueOrderStatus::New })
             }
             EntryMode::Reject(msg) => {
                 g.orders.insert(
                     order.client_id.clone(),
                     VenueOrder {
                         client_id: order.client_id.clone(),
+                        order_id: order.client_id.clone(),
                         status: VenueOrderStatus::Rejected,
                         filled_qty: Decimal::ZERO,
                         avg_price: Decimal::ZERO,
@@ -363,6 +369,7 @@ impl Venue for FakeVenue {
             format!("{}-s", pos.client_id_base),
             VenueOrder {
                 client_id: format!("{}-s", pos.client_id_base),
+                order_id: format!("{}-s", pos.client_id_base),
                 status: VenueOrderStatus::New,
                 filled_qty: Decimal::ZERO,
                 avg_price: Decimal::ZERO,
@@ -373,6 +380,7 @@ impl Venue for FakeVenue {
                 format!("{}-t", pos.client_id_base),
                 VenueOrder {
                     client_id: format!("{}-t", pos.client_id_base),
+                    order_id: format!("{}-t", pos.client_id_base),
                     status: VenueOrderStatus::New,
                     filled_qty: Decimal::ZERO,
                     avg_price: Decimal::ZERO,
@@ -396,6 +404,7 @@ impl Venue for FakeVenue {
             order.client_id.clone(),
             VenueOrder {
                 client_id: order.client_id.clone(),
+                order_id: order.client_id.clone(),
                 status: VenueOrderStatus::New,
                 filled_qty: Decimal::ZERO,
                 avg_price: Decimal::ZERO,
@@ -415,6 +424,7 @@ impl Venue for FakeVenue {
             order.client_id.clone(),
             VenueOrder {
                 client_id: order.client_id.clone(),
+                order_id: order.client_id.clone(),
                 status: VenueOrderStatus::New,
                 filled_qty: Decimal::ZERO,
                 avg_price: Decimal::ZERO,
@@ -438,7 +448,7 @@ impl Venue for FakeVenue {
         Ok(())
     }
 
-        async fn close_partial(&self, symbol: &str, side: Side, qty: Decimal) -> Result<(), VenueError> {
+    async fn close_partial(&self, symbol: &str, side: Side, qty: Decimal) -> Result<Option<VenueOrder>, VenueError> {
         let mut g = self.inner.lock().unwrap();
         if let Some(e) = &g.close_error {
             return Err(VenueError::Rejected(e.clone()));
@@ -456,7 +466,16 @@ impl Venue for FakeVenue {
             g.positions[idx].qty -= qty;
         }
         g.closed.push(format!("{symbol}:{qty}"));
-        Ok(())
+        let cid = format!("fake-part-{symbol}-{}", g.closed.len());
+        let order = VenueOrder {
+            client_id: cid.clone(),
+            order_id: cid.clone(),
+            status: VenueOrderStatus::Filled,
+            filled_qty: qty,
+            avg_price: g.rules.last_price,
+        };
+        g.orders.insert(cid, order.clone());
+        Ok(Some(order))
     }
 
 async fn user_trades(&self, _symbol: &str, since_ms: i64) -> Result<Vec<VenueUserTrade>, VenueError> {
@@ -467,15 +486,30 @@ async fn user_trades(&self, _symbol: &str, since_ms: i64) -> Result<Vec<VenueUse
         let g = self.inner.lock().unwrap();
         Ok(g.incomes.iter().filter(|i| i.ts >= since_ms).cloned().collect())
     }
-    async fn close(&self, symbol: &str) -> Result<(), VenueError> {
+    async fn close(&self, symbol: &str) -> Result<Option<VenueOrder>, VenueError> {
         let mut g = self.inner.lock().unwrap();
         g.close_calls += 1;
         if let Some(e) = &g.close_error {
             // Failed close leaves the position AND its protective orders untouched.
             return Err(VenueError::Rejected(e.clone()));
         }
+        let qty: Decimal = g.positions.iter().filter(|p| p.symbol == symbol).map(|p| p.qty).sum();
+        let cid = format!("fake-close-{symbol}-{}", g.close_calls);
         g.closed.push(symbol.to_string());
         g.positions.retain(|p| p.symbol != symbol);
+        let result = if qty > Decimal::ZERO {
+            let order = VenueOrder {
+                client_id: cid.clone(),
+                order_id: cid.clone(),
+                status: VenueOrderStatus::Filled,
+                filled_qty: qty,
+                avg_price: g.rules.last_price,
+            };
+            g.orders.insert(cid, order.clone());
+            Some(order)
+        } else {
+            None
+        };
         // A successful close cancels the now-orphaned protection orders.
         let ids: Vec<String> = g
             .protection_symbols
@@ -491,6 +525,6 @@ async fn user_trades(&self, _symbol: &str, since_ms: i64) -> Result<Vec<VenueUse
                 }
             }
         }
-        Ok(())
+        Ok(result)
     }
 }

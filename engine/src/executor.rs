@@ -3,7 +3,7 @@
 //! stop failure => close immediately.
 
 use crate::config::EngineConfig;
-use crate::ledger::{Ledger, Trade, TradeStatus};
+use crate::ledger::{ExitState, Ledger, Trade, TradeStatus};
 use crate::modes::{classify_source, demote_on_breach, resolve_mode, Mode};
 use crate::risk::{self, floor_to_step, AccountState, ApprovedOrder, RejectReason, RiskConfig, SymbolState};
 use crate::signal::{dec_opt_str, Entry, Signal, Side};
@@ -31,6 +31,23 @@ pub fn client_id_base(signal_id: &str) -> String {
     let digest = Sha256::digest(signal_id.as_bytes());
     let hex = hex::encode(digest);
     format!("nx{}", &hex[..24])
+}
+
+/// Allocate a new protection generation only after the previous generation was
+/// confirmed closed/cancelled. The pending flag makes ambiguous retries idempotent.
+fn next_protection_generation(trade: &Trade) -> (u32, String) {
+    let has_previous = trade.exit.protection_base.is_some() || trade.exit.stop_client_id.is_some();
+    let seq = if has_previous {
+        trade.exit.stop_seq.saturating_add(1)
+    } else {
+        trade.exit.stop_seq
+    };
+    let base = if has_previous {
+        format!("{}-r{}", trade.client_id_base, seq)
+    } else {
+        trade.client_id_base.clone()
+    };
+    (seq, base)
 }
 
 /// Split a filled quantity into TP1 / TP2 / runner quantities using the
@@ -726,6 +743,7 @@ impl Engine {
                             if o.status.is_terminal_failure() || o.status == crate::venue::VenueOrderStatus::Filled {
                                 fill.filled_qty = o.filled_qty;
                                 fill.avg_price = o.avg_price;
+                                fill.order_id = o.order_id.clone();
                                 confirmed = true;
                                 break;
                             }
@@ -753,9 +771,14 @@ impl Engine {
                             ("fill_at", Some(now.to_string())),
                         ],
                     )?;
+                    let fill_order_id = if fill.order_id.is_empty() {
+                        trade.entry_client_id()
+                    } else {
+                        fill.order_id.clone()
+                    };
                     let _ = self.ledger.record_fill(
                         id,
-                        &trade.entry_client_id(),
+                        &fill_order_id,
                         "entry",
                         avg,
                         fill.filled_qty,
@@ -805,6 +828,50 @@ impl Engine {
         }
     }
 
+    /// Persist the ids before sending protection. If the request is ambiguous, the
+    /// next retry reuses these ids instead of creating a second live order.
+    async fn prepare_protection(
+        &self,
+        trade: &Trade,
+        filled_qty: Decimal,
+    ) -> Result<(Position, ExitState), EngineError> {
+        if trade.exit.protection_pending {
+            let base = trade.protection_base();
+            let pos = Position {
+                client_id_base: base,
+                symbol: trade.symbol.clone(),
+                side: trade.side,
+                qty: filled_qty,
+                entry_price: trade.avg_fill_price.unwrap_or(Decimal::ZERO),
+                stop: trade.stop,
+                take_profit: trade.take_profit,
+            };
+            return Ok((pos, trade.exit.clone()));
+        }
+        let (seq, base) = next_protection_generation(trade);
+        let mut exit = trade.exit.clone();
+        exit.protection_base = Some(base.clone());
+        exit.protection_pending = true;
+        exit.stop_seq = seq;
+        exit.stop_client_id = Some(format!("{}-s", base));
+        exit.stop_qty = Some(filled_qty.normalize());
+        self.ledger.patch(
+            &trade.id,
+            &[("exit_state", Some(serde_json::to_string(&exit).unwrap_or_else(|_| "{}".into())))],
+            now_ms(),
+        )?;
+        let pos = Position {
+            client_id_base: base,
+            symbol: trade.symbol.clone(),
+            side: trade.side,
+            qty: filled_qty,
+            entry_price: trade.avg_fill_price.unwrap_or(Decimal::ZERO),
+            stop: trade.stop,
+            take_profit: trade.take_profit,
+        };
+        Ok((pos, exit))
+    }
+
     /// FILLED -> PROTECTED. Uses the actually filled quantity (handles partial fills).
     /// If the stop cannot be placed, close the position immediately.
     pub async fn protect(&self, id: &str) -> Result<Trade, EngineError> {
@@ -822,24 +889,25 @@ impl Engine {
         if trade.is_tiered() {
             return self.protect_tiered(id, &trade, filled_qty).await;
         }
-        let pos = Position {
-            client_id_base: trade.client_id_base.clone(),
-            symbol: trade.symbol.clone(),
-            side: trade.side,
-            qty: filled_qty,
-            entry_price: trade.avg_fill_price.unwrap_or(Decimal::ZERO),
-            stop: trade.stop,
-            take_profit: trade.take_profit,
-        };
-        self.venue.remember_symbol(&trade.stop_client_id(), &trade.symbol);
+        let (pos, mut exit) = self.prepare_protection(&trade, filled_qty).await?;
+        let stop_cid = exit.stop_client_id.clone().unwrap_or_else(|| trade.stop_client_id());
+        self.venue.remember_symbol(&stop_cid, &trade.symbol);
         match self.venue.place_protection(&pos).await {
             Ok(()) => {
                 let now = now_ms();
+                exit.protection_pending = false;
                 let reason = match trade.take_profit {
                     Some(_) => format!("stop and take-profit placed for qty {}", filled_qty.normalize()),
                     None => format!("stop placed for qty {}", filled_qty.normalize()),
                 };
-                self.ledger.transition(id, &[TradeStatus::Filled], TradeStatus::Protected, Some(&reason), now, &[])?;
+                self.ledger.transition(
+                    id,
+                    &[TradeStatus::Filled],
+                    TradeStatus::Protected,
+                    Some(&reason),
+                    now,
+                    &[("exit_state", Some(serde_json::to_string(&exit).unwrap_or_else(|_| "{}".into())))],
+                )?;
                 Ok(self.ledger.get(id)?.unwrap())
             }
             Err(pe) if pe.is_ambiguous() => {
@@ -855,18 +923,19 @@ impl Engine {
                 // Stop definitively rejected: close immediately rather than leaving an unprotected position.
                 let now = now_ms();
                 match self.venue.close(&trade.symbol).await {
-                    Ok(()) => {
+                    Ok(close_order) => {
                         let reason = format!(
                             "stop failed ({pe}); position closed immediately for qty {}",
                             filled_qty.normalize()
                         );
-                        self.ledger.transition(
-                            id,
-                            &[TradeStatus::Filled],
-                            TradeStatus::Closed,
-                            Some(&reason),
+                        self.transition_close(
+                            &trade,
+                            filled_qty,
+                            close_order.as_ref(),
+                            None,
+                            &reason,
                             now,
-                            &[("closed_at", Some(now.to_string()))],
+                            &[TradeStatus::Filled],
                         )?;
                         Ok(self.ledger.get(id)?.unwrap())
                     }
@@ -890,20 +959,20 @@ impl Engine {
             Err(_) => (Decimal::new(1, 3), Decimal::new(1, 3)),
         };
         let (p1, p2, p3, merged) = compute_exit_parts(filled_qty, &trade.exit.split, step, min_qty);
-        let mut exit = trade.exit.clone();
+        let (_, mut exit) = self.prepare_protection(trade, filled_qty).await?;
+        let protection_base = exit.protection_base.clone().unwrap_or_else(|| trade.client_id_base.clone());
         exit.tp1_qty = Some(p1);
         exit.tp2_qty = Some(p2);
         exit.runner_qty = Some(p3);
         exit.parts_merged = merged;
         exit.initial_stop = Some(trade.stop);
-        exit.stop_seq = 0;
-        exit.stop_client_id = Some(format!("{}-s", trade.client_id_base));
+        exit.stop_client_id = Some(format!("{}-s", protection_base));
         exit.stop_qty = Some(filled_qty.normalize());
         let exit_json = serde_json::to_string(&exit).unwrap_or_else(|_| "{}".into());
         let now = now_ms();
         self.ledger.patch(id, &[("exit_state", Some(exit_json))], now)?;
 
-        let stop_cid = trade.stop_client_id();
+        let stop_cid = exit.stop_client_id.clone().unwrap();
         self.venue.remember_symbol(&stop_cid, &trade.symbol);
         let stop_order = ProtectiveOrder {
             client_id: stop_cid.clone(),
@@ -925,18 +994,19 @@ impl Engine {
                 return Ok(self.ledger.get(id)?.unwrap());
             }
             match self.venue.close(&trade.symbol).await {
-                Ok(()) => {
+                Ok(close_order) => {
                     let reason = format!(
                         "stop failed ({pe}); position closed immediately for qty {}",
                         filled_qty.normalize()
                     );
-                    self.ledger.transition(
-                        id,
-                        &[TradeStatus::Filled],
-                        TradeStatus::Closed,
-                        Some(&reason),
+                    self.transition_close(
+                        &trade,
+                        filled_qty,
+                        close_order.as_ref(),
+                        None,
+                        &reason,
                         now,
-                        &[("closed_at", Some(now.to_string()))],
+                        &[TradeStatus::Filled],
                     )?;
                     Ok(self.ledger.get(id)?.unwrap())
                 }
@@ -953,7 +1023,7 @@ impl Engine {
             let mut tp_errors: Vec<String> = Vec::new();
             if p1 > Decimal::ZERO {
                 let o = ProtectiveOrder {
-                    client_id: trade.tp1_client_id(),
+                    client_id: format!("{}-p1", protection_base),
                     symbol: trade.symbol.clone(),
                     side: trade.side,
                     kind: ProtectiveKind::TakeProfitMarket,
@@ -967,7 +1037,7 @@ impl Engine {
             }
             if p2 > Decimal::ZERO {
                 let o = ProtectiveOrder {
-                    client_id: trade.tp2_client_id(),
+                    client_id: format!("{}-p2", protection_base),
                     symbol: trade.symbol.clone(),
                     side: trade.side,
                     kind: ProtectiveKind::TakeProfitMarket,
@@ -994,6 +1064,7 @@ impl Engine {
             if !tp_errors.is_empty() {
                 reason.push_str(&format!("; take-profit placement failed ({}), will retry", tp_errors.join("; ")));
             }
+            exit.protection_pending = false;
             self.ledger.transition(
                 id,
                 &[TradeStatus::Filled],
@@ -1311,6 +1382,7 @@ mod tests {
         v.seed_order(
             crate::venue::VenueOrder {
                 client_id: t.entry_client_id(),
+                order_id: t.entry_client_id(),
                 status: crate::venue::VenueOrderStatus::PartiallyFilled,
                 filled_qty: dec("0.4"),
                 avg_price: dec("100"),
@@ -1395,6 +1467,7 @@ mod tests {
         v.seed_order(
             crate::venue::VenueOrder {
                 client_id: format!("{base2}-e"),
+                order_id: format!("{base2}-e"),
                 status: crate::venue::VenueOrderStatus::Filled,
                 filled_qty: dec("1"),
                 avg_price: dec("100"),

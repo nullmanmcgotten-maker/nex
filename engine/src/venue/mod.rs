@@ -95,6 +95,9 @@ impl VenueOrderStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fill {
+    /// Exchange order id when supplied by the venue; client id is the fallback.
+    #[serde(default)]
+    pub order_id: String,
     #[serde(with = "crate::signal::dec_str")]
     pub filled_qty: Decimal,
     #[serde(with = "crate::signal::dec_str")]
@@ -141,6 +144,10 @@ pub struct ProtectiveOrder {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VenueOrder {
     pub client_id: String,
+    /// Exchange-assigned order id. Client ids are retained separately because
+    /// Binance userTrades reports the numeric orderId, not the client order id.
+    #[serde(default)]
+    pub order_id: String,
     pub status: VenueOrderStatus,
     #[serde(with = "crate::signal::dec_str")]
     pub filled_qty: Decimal,
@@ -222,11 +229,13 @@ pub trait Venue: Send + Sync {
     /// Close the open position on `symbol`. Adapters must not remove the protective
     /// orders before the closing order succeeds; cancellation happens after the close
     /// (or when there is no open position).
-    async fn close(&self, symbol: &str) -> Result<(), VenueError>;
+    /// Close the open position and return the resulting order when the venue
+    /// provides one. This lets the ledger record the actual exit price and order id.
+    async fn close(&self, symbol: &str) -> Result<Option<VenueOrder>, VenueError>;
     /// Venues whose lookup needs a symbol (Binance) cache it here before sending or reconciling.
     fn remember_symbol(&self, _client_id: &str, _symbol: &str) {}
     /// Partially reduce an open position. Only implemented by venues that support it.
-    async fn close_partial(&self, _symbol: &str, _side: Side, _qty: Decimal) -> Result<(), VenueError> {
+    async fn close_partial(&self, _symbol: &str, _side: Side, _qty: Decimal) -> Result<Option<VenueOrder>, VenueError> {
         Err(VenueError::Rejected("partial close is not supported by this venue".into()))
     }
     /// Executions for a symbol since a timestamp (used for fee/net-PnL accounting).

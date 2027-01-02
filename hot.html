@@ -14,6 +14,6 @@ async function load(){
 }
 const l=document.getElementById('l');
 get('/api/auto/status').then(s=>l.value=s.level);
-l.onchange=()=>fetch('/api/auto/level',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({level:l.value})}).then(r=>r.json()).then(s=>l.value=s.level);
+l.onchange=()=>fetch('/api/auto/level',{method:'POST',headers:{'Content-Type':'application/json','X-Nexus-Settings':'1'},body:JSON.stringify({level:l.value})}).then(r=>r.json()).then(s=>l.value=s.level);
 load();setInterval(load,60000);
 </script>
